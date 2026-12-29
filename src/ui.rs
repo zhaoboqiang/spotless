@@ -206,8 +206,9 @@ fn item_row(it: &Item, expanded: bool, lang: Lang) -> Row<'static> {
         marker(it.selected),
         Cell::from(name),
         Cell::from(Span::styled(it.tool.category.label(lang), dim())),
-        Cell::from(Span::styled(size, base)),
-        Cell::from(Span::styled(files, dim())),
+        // 数字列右对齐便于比较 / numeric columns are right-aligned for comparison
+        Cell::from(Line::from(Span::styled(size, base)).right_aligned()),
+        Cell::from(Line::from(Span::styled(files, dim())).right_aligned()),
         Cell::from(method),
         Cell::from(Span::styled(result, result_style)),
     ])
@@ -222,11 +223,14 @@ fn group_row(group: &Group, expanded: bool) -> Row<'static> {
             Span::raw(group.name.clone()),
         ])),
         Cell::from(""),
-        Cell::from(fmt_bytes(group.bytes())),
-        Cell::from(Span::styled(
-            format!("{selected}/{}", group.versions.len()),
-            dim(),
-        )),
+        Cell::from(Line::from(fmt_bytes(group.bytes())).right_aligned()),
+        Cell::from(
+            Line::from(Span::styled(
+                format!("{selected}/{}", group.versions.len()),
+                dim(),
+            ))
+            .right_aligned(),
+        ),
         Cell::from(""),
         Cell::from(""),
     ])
@@ -283,7 +287,7 @@ fn version_row(
             Span::raw(version_label(v, policy)),
         ])),
         Cell::from(""),
-        Cell::from(fmt_bytes(v.bytes)),
+        Cell::from(Line::from(fmt_bytes(v.bytes)).right_aligned()),
         Cell::from(""),
         Cell::from(Line::from(vec![
             Span::styled(modified, dim()),
@@ -316,14 +320,15 @@ fn table_row(app: &App, row: RowRef) -> Row<'static> {
 
 fn draw_table(f: &mut Frame, area: Rect, app: &App) {
     let t = app.lang.text();
+    let right = |text| Cell::from(Line::from(text).right_aligned());
     let header = Row::new([
-        "",
-        t.col_tool,
-        t.col_category,
-        t.col_size,
-        t.col_files,
-        t.col_method,
-        t.col_result,
+        Cell::from(""),
+        Cell::from(t.col_tool),
+        Cell::from(t.col_category),
+        right(t.col_size),
+        right(t.col_files),
+        Cell::from(t.col_method),
+        Cell::from(t.col_result),
     ])
     .style(Style::new().add_modifier(Modifier::BOLD));
     let rows = app.rows();
