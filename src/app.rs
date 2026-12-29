@@ -14,6 +14,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::cleaner::{self, Running};
 use crate::env::Env;
+use crate::i18n::Lang;
 use crate::registry::{Clean, Risk, Tool};
 use crate::scan;
 use crate::util::fmt_bytes;
@@ -39,14 +40,47 @@ pub enum Status {
     Failed,
 }
 
+/// 失败原因，语言无关；渲染时由 `Note::render` 翻译 / language-neutral failure reason
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Note {
+    /// 官方命令无法启动 / the official command could not be started
+    Spawn { exe: String, error: String },
+    /// 官方命令非零退出：`status` 为 ExitStatus 的 Display 输出，`stderr` 为首行
+    Exit { status: String, stderr: String },
+}
+
+impl Note {
+    pub fn render(&self, lang: Lang) -> String {
+        match self {
+            Note::Spawn { exe, error } => lang.note_spawn(exe, error),
+            Note::Exit { status, stderr } => lang.note_exit(status, stderr),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Outcome {
     pub freed: u64,
     pub errors: u32,
     pub elapsed: Duration,
-    /// 失败原因（命令退出码 + stderr 首行）
-    pub note: Option<String>,
+    pub note: Option<Note>,
     pub status: Status,
+}
+
+/// 底部状态消息，语言无关；`App::status_text` 渲染 / footer status, language-neutral
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusMsg {
+    Selected {
+        n: usize,
+        bytes: u64,
+    },
+    NothingSelected,
+    Cancelling,
+    Finished {
+        cancelled: bool,
+        n: usize,
+        freed: u64,
+    },
 }
 
 pub struct Item {
@@ -121,7 +155,7 @@ pub struct Cleaning {
     pub before: u64,
     pub deleted: u64,
     pub item_errors: u32,
-    pub item_note: Option<String>,
+    pub item_note: Option<Note>,
     pub step: Step,
     pub freed_total: u64,
     pub cancel_requested: bool,
@@ -162,7 +196,8 @@ pub struct App {
     /// 未完成的初始扫描数
     pub pending: usize,
     pub cleaning: Option<Cleaning>,
-    pub status: String,
+    pub lang: Lang,
+    pub status: Option<StatusMsg>,
     pub ticks: u64,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
@@ -170,7 +205,7 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(tools: Vec<Tool>, env: Env) -> App {
+    pub fn new(tools: Vec<Tool>, env: Env, lang: Lang) -> App {
         let (tx, rx) = channel();
         let items = tools.iter().map(|t| Item::new(*t)).collect();
         let mut app = App {
@@ -182,7 +217,8 @@ impl App {
             generation: 0,
             pending: 0,
             cleaning: None,
-            status: String::new(),
+            lang,
+            status: None,
             ticks: 0,
             tx,
             rx,
@@ -200,7 +236,7 @@ impl App {
         }
         self.pending = self.items.len();
         self.phase = Phase::Scanning;
-        self.status.clear();
+        self.status = None;
         let jobs: Vec<usize> = (0..self.items.len()).collect();
         spawn_scan(
             jobs,
@@ -222,6 +258,25 @@ impl App {
             .iter()
             .filter(|i| i.selected)
             .fold((0, 0), |(n, b), i| (n + 1, b + i.bytes))
+    }
+
+    /// 底部状态栏文本（空表示无消息）
+    pub fn status_text(&self) -> String {
+        match self.status {
+            None => String::new(),
+            Some(StatusMsg::Selected { n, bytes }) => {
+                self.lang.status_selected(n, &fmt_bytes(bytes))
+            }
+            Some(StatusMsg::NothingSelected) => {
+                self.lang.text().status_nothing_selected.to_string()
+            }
+            Some(StatusMsg::Cancelling) => self.lang.text().status_cancelling.to_string(),
+            Some(StatusMsg::Finished {
+                cancelled,
+                n,
+                freed,
+            }) => self.lang.status_finished(cancelled, n, &fmt_bytes(freed)),
+        }
     }
 
     /// 处理后台消息；扫描完成时排序并进入 Idle
@@ -301,7 +356,7 @@ impl App {
                 .rank()
                 .cmp(&b.tool.category.rank())
                 .then(b.bytes.cmp(&a.bytes))
-                .then(a.tool.name.cmp(b.tool.name))
+                .then(a.tool.name_en.cmp(b.tool.name_en))
         });
         self.cursor = 0;
         self.phase = Phase::Idle;
@@ -320,6 +375,7 @@ impl App {
                 }
             }
             KeyCode::Esc if self.phase == Phase::Cleaning => self.cancel_clean(),
+            KeyCode::Char('l') => self.lang = self.lang.toggle(),
             KeyCode::Up | KeyCode::Char('k') => self.move_cursor(-1),
             KeyCode::Down | KeyCode::Char('j') => self.move_cursor(1),
             KeyCode::Char(' ') if self.phase == Phase::Idle => self.toggle_current(),
@@ -364,11 +420,7 @@ impl App {
 
     fn refresh_status(&mut self) {
         let (n, bytes) = self.selected_summary();
-        self.status = if n == 0 {
-            String::new()
-        } else {
-            format!("已选 {n} 项 · 可释放 {}", fmt_bytes(bytes))
-        };
+        self.status = (n > 0).then_some(StatusMsg::Selected { n, bytes });
     }
 
     fn start_clean(&mut self) {
@@ -380,11 +432,11 @@ impl App {
             .map(|(id, _)| id)
             .collect();
         if queue.is_empty() {
-            self.status = "没有选中可清理的项".into();
+            self.status = Some(StatusMsg::NothingSelected);
             return;
         }
         self.phase = Phase::Cleaning;
-        self.status.clear();
+        self.status = None;
         self.cleaning = Some(Cleaning {
             queue,
             pos: 0,
@@ -423,7 +475,7 @@ impl App {
                     match spawned {
                         Ok(running) => Step::Command { running },
                         Err(e) => {
-                            spawn_error = Some(format!("无法启动 {}: {e}", it.tool.exe));
+                            spawn_error = Some((it.tool.exe.to_string(), e));
                             Step::PostScan
                         }
                     }
@@ -465,8 +517,11 @@ impl App {
         };
         if let Some(c) = self.cleaning.as_mut() {
             c.step = step;
-            if let Some(note) = spawn_error {
-                c.item_note = Some(note);
+            if let Some((exe, error)) = spawn_error {
+                c.item_note = Some(Note::Spawn {
+                    exe,
+                    error: error.to_string(),
+                });
                 let (id, before) = (c.queue[c.pos], c.before);
                 self.on_post_scan(id, before, 1);
             }
@@ -486,7 +541,7 @@ impl App {
             Step::Delete => self.cancel.store(true, Ordering::Relaxed),
             Step::PostScan => {}
         }
-        self.status = "正在取消：等待当前项结束…".into();
+        self.status = Some(StatusMsg::Cancelling);
     }
 
     /// 每个 tick：推进动画、轮询官方命令子进程；退出后记录退出码并重扫
@@ -506,11 +561,10 @@ impl App {
             return;
         };
         if !status.success() && !c.cancel_requested {
-            let first = stderr.lines().next().unwrap_or("").trim();
-            c.item_note = Some(if first.is_empty() {
-                format!("命令退出码 {status}")
-            } else {
-                format!("命令退出码 {status}：{first}")
+            let first = stderr.lines().next().unwrap_or("").trim().to_string();
+            c.item_note = Some(Note::Exit {
+                status: status.to_string(),
+                stderr: first,
             });
         }
         let id = c.queue[c.pos];
@@ -583,12 +637,11 @@ impl App {
         if finished {
             self.phase = Phase::Idle;
             self.cleaning = None;
-            self.status = format!(
-                "{}：处理 {} 项，释放 {}",
-                if cancel { "已取消" } else { "清理完成" },
-                pos + 1,
-                fmt_bytes(freed)
-            );
+            self.status = Some(StatusMsg::Finished {
+                cancelled: cancel,
+                n: pos + 1,
+                freed,
+            });
             return;
         }
         c.pos += 1;
@@ -766,7 +819,8 @@ mod tests {
         write(&tmp.path().join("cache/a/f1"), 100);
         write(&tmp.path().join("cache/f2"), 50);
         let tool = Tool {
-            name: "t-cache",
+            name_en: "t-cache",
+            name_zh: "t-cache",
             category: Category::Dev,
             exe: "",
             dirs: cache_dirs,
@@ -774,7 +828,7 @@ mod tests {
             clean: Clean::Delete,
             risk: Risk::Safe,
         };
-        let mut app = App::new(vec![tool], test_env(tmp.path()));
+        let mut app = App::new(vec![tool], test_env(tmp.path()), Lang::En);
         assert_eq!(app.phase, Phase::Scanning);
         settle(&mut app, Phase::Scanning);
         assert_eq!(app.phase, Phase::Idle);
@@ -787,11 +841,18 @@ mod tests {
         assert_eq!(app.phase, Phase::Cleaning);
         settle(&mut app, Phase::Cleaning);
         assert_eq!(app.phase, Phase::Idle);
-        assert!(
-            app.status.starts_with("清理完成：处理 1 项，释放 150 B"),
-            "{}",
-            app.status
+        assert_eq!(
+            app.status,
+            Some(StatusMsg::Finished {
+                cancelled: false,
+                n: 1,
+                freed: 150
+            })
         );
+        assert_eq!(app.status_text(), "done: 1 item(s) processed, 150 B freed");
+        app.lang = Lang::Zh;
+        assert_eq!(app.status_text(), "清理完成：处理 1 项，释放 150 B");
+        app.lang = Lang::En;
         let it = &app.items[0];
         let o = it.outcome.as_ref().unwrap();
         assert_eq!((o.freed, o.status, o.errors), (150, Status::Cleaned, 0));
@@ -806,7 +867,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         write(&tmp.path().join("cache/f"), 10);
         let tool = Tool {
-            name: "redl",
+            name_en: "redl",
+            name_zh: "redl",
             category: Category::Dev,
             exe: "",
             dirs: cache_dirs,
@@ -814,12 +876,13 @@ mod tests {
             clean: Clean::Delete,
             risk: Risk::Redownload,
         };
-        let mut app = App::new(vec![tool], test_env(tmp.path()));
+        let mut app = App::new(vec![tool], test_env(tmp.path()), Lang::En);
         settle(&mut app, Phase::Scanning);
         assert!(!app.items[0].selected);
         assert!(!app.handle_key(KeyCode::Char('c').into()), "清理不退出程序");
         assert_eq!(app.phase, Phase::Idle);
-        assert_eq!(app.status, "没有选中可清理的项");
+        assert_eq!(app.status, Some(StatusMsg::NothingSelected));
+        assert_eq!(app.status_text(), "nothing selected to clean");
     }
 
     #[test]
@@ -832,7 +895,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         write(&tmp.path().join("cache/f"), 10);
         let tool = Tool {
-            name: "cmd-tool",
+            name_en: "cmd-tool",
+            name_zh: "cmd-tool",
             category: Category::Dev,
             exe,
             dirs: cache_dirs,
@@ -840,7 +904,7 @@ mod tests {
             clean: Clean::Command(args),
             risk: Risk::Safe,
         };
-        let mut app = App::new(vec![tool], test_env(tmp.path()));
+        let mut app = App::new(vec![tool], test_env(tmp.path()), Lang::En);
         settle(&mut app, Phase::Scanning);
         assert!(app.items[0].exe.is_some(), "PATH 中应能解析 {exe}");
         app.start_clean();
@@ -863,7 +927,8 @@ mod tests {
         };
         let tmp = tempfile::tempdir().unwrap();
         let tool = Tool {
-            name: "bad",
+            name_en: "bad",
+            name_zh: "bad",
             category: Category::Dev,
             exe,
             dirs: cache_dirs,
@@ -871,15 +936,27 @@ mod tests {
             clean: Clean::Command(args),
             risk: Risk::Safe,
         };
-        let mut app = App::new(vec![tool], test_env(tmp.path()));
+        let mut app = App::new(vec![tool], test_env(tmp.path()), Lang::En);
         settle(&mut app, Phase::Scanning);
         app.items[0].selected = true;
         app.start_clean();
         settle(&mut app, Phase::Cleaning);
         let o = app.items[0].outcome.as_ref().unwrap();
         assert_eq!(o.status, Status::Failed);
-        let note = o.note.as_deref().unwrap();
-        assert!(note.contains("boom") && note.contains('3'), "{note}");
+        let Note::Exit { status, stderr } = o.note.as_ref().unwrap() else {
+            panic!("expected exit note, got {:?}", o.note);
+        };
+        assert!(
+            status.contains('3') && stderr.contains("boom"),
+            "{status} {stderr}"
+        );
+        assert!(
+            o.note
+                .as_ref()
+                .unwrap()
+                .render(Lang::En)
+                .starts_with("command exited with")
+        );
     }
 
     #[test]
@@ -891,7 +968,8 @@ mod tests {
         };
         let tmp = tempfile::tempdir().unwrap();
         let tool = Tool {
-            name: "slow",
+            name_en: "slow",
+            name_zh: "slow",
             category: Category::Dev,
             exe,
             dirs: cache_dirs,
@@ -899,24 +977,56 @@ mod tests {
             clean: Clean::Command(args),
             risk: Risk::Safe,
         };
-        let mut app = App::new(vec![tool], test_env(tmp.path()));
+        let mut app = App::new(vec![tool], test_env(tmp.path()), Lang::En);
         settle(&mut app, Phase::Scanning);
         app.items[0].selected = true;
         app.start_clean();
         thread::sleep(Duration::from_millis(300));
         let started = Instant::now();
         assert!(!app.handle_key(KeyEvent::from(KeyCode::Esc)));
-        assert!(app.status.starts_with("正在取消"));
+        assert_eq!(app.status, Some(StatusMsg::Cancelling));
         settle(&mut app, Phase::Cleaning);
         assert!(
             started.elapsed() < Duration::from_secs(5),
             "kill 后应很快结束"
         );
-        assert!(app.status.starts_with("已取消"), "{}", app.status);
+        assert_eq!(
+            app.status,
+            Some(StatusMsg::Finished {
+                cancelled: true,
+                n: 1,
+                freed: 0
+            })
+        );
         assert_eq!(
             app.items[0].outcome.as_ref().unwrap().status,
             Status::Cleaned
         );
+    }
+
+    #[test]
+    fn l_key_toggles_language_without_disturbing_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(&tmp.path().join("cache/f"), 10);
+        let tool = Tool {
+            name_en: "t",
+            name_zh: "t",
+            category: Category::Dev,
+            exe: "",
+            dirs: cache_dirs,
+            probe: None,
+            clean: Clean::Delete,
+            risk: Risk::Safe,
+        };
+        let mut app = App::new(vec![tool], test_env(tmp.path()), Lang::En);
+        settle(&mut app, Phase::Scanning);
+        assert_eq!(app.items[0].tool.name(app.lang), "t");
+        assert!(!app.handle_key(KeyCode::Char('l').into()));
+        assert_eq!(app.lang, Lang::Zh);
+        assert_eq!(app.status_text(), "已选 1 项 · 可释放 10 B");
+        assert!(!app.handle_key(KeyCode::Char('l').into()));
+        assert_eq!(app.lang, Lang::En);
+        assert_eq!(app.phase, Phase::Idle);
     }
 
     #[test]

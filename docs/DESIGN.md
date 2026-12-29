@@ -1,126 +1,139 @@
-# spotless 设计文档
+# spotless — Design
 
-## 1. 目标
+English | [简体中文](DESIGN.zh-CN.md)
 
-扫描**程序员 / 游戏 / AI** 开发环境中各类工具产生的缓存，列出可清理项与占用空间（空间清单），
-逐项通过**官方命令**清理；TUI 展示清单、进度条与结果。
+## 1. Goal
 
-非目标：卸载软件、删除项目内 `target/`、系统级清理（WinSxS / Windows Update 残留）、删除任何非缓存数据。
+Scan the caches produced by the tools behind **developer / gaming / AI** environments, list every cleanable item
+with its size (a space inventory), and clean the selected items **through each tool's official command**, one by one,
+with a TUI showing the inventory, a progress bar and the results.
 
-## 2. 核心概念
+Non-goals: uninstalling software, deleting project-local `target/` directories, OS-level cleanup (WinSxS / Windows
+Update leftovers), deleting anything that is not a cache.
 
-| 概念 | 说明 |
+## 2. Core concepts
+
+| Concept | Meaning |
 |---|---|
-| Tool（工具项） | 一个可独立清理的缓存单元，归属一个分类（开发 / AI / 游戏·显卡 / 系统） |
-| 探测 | 可执行文件在 `PATH` 中（Windows 按 `PATHEXT` 解析）**或**缓存目录存在 → 已安装 |
-| 定位 | 优先环境变量 / 官方「打印缓存路径」命令（probe），兜底默认路径；多路径取并集，仅统计存在的目录 |
-| 清理策略 `Clean` | `Command`：官方 CLI；`Delete`：官方无 CLI 时递归删除缓存目录**内容**（保留目录本身） |
-| 风险 `Risk` | `Safe`：可自动重建，默认选中；`Redownload`：清理后需重新下载，默认不选中 |
-| 退化 | `Command` 的工具不在 `PATH` 时自动退化为 `Delete`，详情面板标注 |
+| Tool | One independently cleanable cache unit, belonging to a category (dev / AI / gaming·GPU / system) |
+| Detection | Executable found on `PATH` (via `PATHEXT` on Windows) **or** cache directory exists → installed |
+| Location | Environment variables / official "print cache path" commands (probes) first, defaults as fallback; multiple paths are unioned and only existing directories are measured |
+| `Clean` strategy | `Command`: official CLI. `Delete`: no official CLI exists → recursively delete the cache directory's **contents** (the directory itself is kept) |
+| `Risk` | `Safe`: rebuilt automatically, preselected. `Redownload`: must be downloaded again, opt-in |
+| Fallback | A `Command` tool whose executable is not on `PATH` degrades to `Delete`; the details panel says so |
 
-**安全约束**
+**Safety constraints**
 
-- 只操作注册表登记的绝对路径；启动时校验：拒绝盘符根、用户目录、`AppData` 根。
-- 不跟随符号链接 / junction（`symlink_metadata`），避免越界与环。
-- 被占用 / 无权限的文件计入 `errors` 并跳过，不中断。
-- 子进程 `stdout` 丢弃、`stderr` 单独线程收集（避免管道阻塞），Windows 下 `CREATE_NO_WINDOW`。
+- Only registered absolute paths are touched; validated at scan time: drive roots, the home directory and the `AppData` roots are refused.
+- Symbolic links / junctions are never followed (`symlink_metadata` semantics), which prevents escapes and cycles.
+- In-use / inaccessible files are counted in `errors` and skipped; nothing aborts.
+- Child processes: `stdout` discarded, `stderr` collected on a separate thread (no pipe deadlock), `CREATE_NO_WINDOW` on Windows.
 
-## 3. 工具注册表（Windows 路径为主；Linux / macOS 取对应默认位置）
+## 3. Tool registry (Windows paths first; Linux / macOS use the corresponding defaults)
 
-| 分类 | Tool | 缓存位置 | 官方清理命令 | 策略 | 风险 |
+| Category | Tool | Cache location | Official command | Strategy | Risk |
 |---|---|---|---|---|---|
-| 开发 | npm | `%LOCALAPPDATA%\npm-cache`（probe `npm config get cache`） | `npm cache clean --force` | Command | Safe |
-| 开发 | pnpm | probe `pnpm store path`；默认 `%LOCALAPPDATA%\pnpm\store` | `pnpm store prune` | Command | Safe |
-| 开发 | yarn | `%LOCALAPPDATA%\Yarn\Cache`；`~/.yarn/berry/cache` | `yarn cache clean` | Command | Safe |
-| 开发 | bun | `%USERPROFILE%\.bun\install\cache`（`BUN_INSTALL`） | `bun pm cache rm -g` | Command | Safe |
-| 开发 | pip | `%LOCALAPPDATA%\pip\cache`（probe `pip cache dir` / `PIP_CACHE_DIR`） | `pip cache purge` | Command | Safe |
-| 开发 | uv | probe `uv cache dir` / `UV_CACHE_DIR`；默认 `%LOCALAPPDATA%\uv\cache` | `uv cache clean` | Command | Safe |
-| 开发 | poetry | `~/.cache/pypoetry/cache` | `poetry cache clear pypi --all` | Command | Safe |
-| 开发 | conda | `~/miniconda3\pkgs`、`~/anaconda3\pkgs` | `conda clean --all -y` | Command | Safe |
-| 开发 | scoop | `%USERPROFILE%\scoop\cache` | `scoop cache rm *` | Command | Safe |
-| 开发 | deno | `DENO_DIR`；默认 `%LOCALAPPDATA%\deno` | `deno clean` | Command | Safe |
-| 开发 | go build cache | `GOCACHE`（probe `go env GOCACHE`） | `go clean -cache` | Command | Safe |
-| 开发 | cargo | `CARGO_HOME\registry`、`CARGO_HOME\git` | 无官方命令 | Delete | Redownload |
-| 开发 | go module cache | `GOMODCACHE`（probe `go env GOMODCACHE`） | `go clean -modcache` | Command | Redownload |
-| 开发 | NuGet http cache | `%LOCALAPPDATA%\NuGet\v3-cache`、`plugins-cache` | `dotnet nuget locals http-cache --clear` | Command | Safe |
-| 开发 | NuGet global packages | `NUGET_PACKAGES`；默认 `~/.nuget/packages` | `dotnet nuget locals global-packages --clear` | Command | Redownload |
-| 开发 | gradle | `GRADLE_USER_HOME\caches` | 无官方命令 | Delete | Redownload |
-| 开发 | maven | `~/.m2/repository` | 无官方命令 | Delete | Redownload |
-| 开发 | JetBrains | `%LOCALAPPDATA%\JetBrains\<Product>\{caches,index,log}` | 无官方命令 | Delete | Safe |
-| 开发 | VS Code | `%APPDATA%\Code\{Cache,Code Cache,CachedData,CachedExtensionVSIXs,GPUCache}` | 无官方命令 | Delete | Safe |
-| AI | Hugging Face | `HF_HOME\hub`；默认 `~/.cache/huggingface/hub` | `huggingface-cli delete-cache` 仅交互式 | Delete | Redownload |
-| 游戏 | NVIDIA DXCache | `%LOCALAPPDATA%\NVIDIA\DXCache`、`NVIDIA Corporation\NV_Cache` | 无官方命令 | Delete | Safe |
-| 游戏 | NVIDIA GLCache | `%LOCALAPPDATA%\NVIDIA\GLCache` | 无官方命令 | Delete | Safe |
-| 游戏 | DirectX Shader Cache | `%LOCALAPPDATA%\D3DSCache` | Windows 设置 → 存储 → 临时文件（无 CLI） | Delete | Safe |
-| 游戏 | Steam 下载缓存 | `<Steam>\appcache\httpcache`；Steam 路径取注册表 `HKCU\Software\Valve\Steam\SteamPath` | 客户端「清除下载缓存」（无 CLI） | Delete | Safe |
-| 游戏 | Steam 着色器缓存 | `<Steam>\steamapps\shadercache` | 无官方命令 | Delete | Redownload |
-| 游戏 | Epic Games | `%LOCALAPPDATA%\EpicGamesLauncher\Saved\webcache_*` | 无官方命令 | Delete | Safe |
-| 系统 | 临时文件 | `%TEMP%` | 磁盘清理（无 CLI） | Delete | Safe |
+| dev | npm | `%LOCALAPPDATA%\npm-cache` (probe `npm config get cache`) | `npm cache clean --force` | Command | Safe |
+| dev | pnpm | probe `pnpm store path`; default `%LOCALAPPDATA%\pnpm\store` | `pnpm store prune` | Command | Safe |
+| dev | yarn | `%LOCALAPPDATA%\Yarn\Cache`; `~/.yarn/berry/cache` | `yarn cache clean` | Command | Safe |
+| dev | bun | `%USERPROFILE%\.bun\install\cache` (`BUN_INSTALL`) | `bun pm cache rm -g` | Command | Safe |
+| dev | pip | `%LOCALAPPDATA%\pip\cache` (probe `pip cache dir` / `PIP_CACHE_DIR`) | `pip cache purge` | Command | Safe |
+| dev | uv | probe `uv cache dir` / `UV_CACHE_DIR`; default `%LOCALAPPDATA%\uv\cache` | `uv cache clean` | Command | Safe |
+| dev | poetry | `~/.cache/pypoetry/cache` | `poetry cache clear pypi --all` | Command | Safe |
+| dev | conda | `~/miniconda3\pkgs`, `~/anaconda3\pkgs` | `conda clean --all -y` | Command | Safe |
+| dev | scoop | `%USERPROFILE%\scoop\cache` | `scoop cache rm *` | Command | Safe |
+| dev | deno | `DENO_DIR`; default `%LOCALAPPDATA%\deno` | `deno clean` | Command | Safe |
+| dev | go build cache | `GOCACHE` (probe `go env GOCACHE`) | `go clean -cache` | Command | Safe |
+| dev | cargo | `CARGO_HOME\registry`, `CARGO_HOME\git` | none | Delete | Redownload |
+| dev | go module cache | `GOMODCACHE` (probe `go env GOMODCACHE`) | `go clean -modcache` | Command | Redownload |
+| dev | NuGet http cache | `%LOCALAPPDATA%\NuGet\v3-cache`, `plugins-cache` | `dotnet nuget locals http-cache --clear` | Command | Safe |
+| dev | NuGet packages | `NUGET_PACKAGES`; default `~/.nuget/packages` | `dotnet nuget locals global-packages --clear` | Command | Redownload |
+| dev | gradle | `GRADLE_USER_HOME\caches` | none | Delete | Redownload |
+| dev | maven | `~/.m2/repository` | none | Delete | Redownload |
+| dev | JetBrains | `%LOCALAPPDATA%\JetBrains\<Product>\{caches,index,log}` | none | Delete | Safe |
+| dev | VS Code | `%APPDATA%\Code\{Cache,Code Cache,CachedData,CachedExtensionVSIXs,GPUCache}` | none | Delete | Safe |
+| AI | Hugging Face | `HF_HOME\hub`; default `~/.cache/huggingface/hub` | `huggingface-cli delete-cache` (interactive only) | Delete | Redownload |
+| game | NVIDIA DXCache | `%LOCALAPPDATA%\NVIDIA\DXCache`, `NVIDIA Corporation\NV_Cache` | none | Delete | Safe |
+| game | NVIDIA GLCache | `%LOCALAPPDATA%\NVIDIA\GLCache` | none | Delete | Safe |
+| game | DirectX Shader Cache | `%LOCALAPPDATA%\D3DSCache` | Windows Settings → Storage → Temporary files (no CLI) | Delete | Safe |
+| game | Steam download cache | `<Steam>\appcache\httpcache`; Steam path from registry `HKCU\Software\Valve\Steam\SteamPath` | client "Clear Download Cache" (no CLI) | Delete | Safe |
+| game | Steam shader cache | `<Steam>\steamapps\shadercache` | none | Delete | Redownload |
+| game | Epic Games | `%LOCALAPPDATA%\EpicGamesLauncher\Saved\webcache_*` | none | Delete | Safe |
+| system | temp files | `%TEMP%` | Disk Cleanup (no CLI) | Delete | Safe |
 
-## 4. 扫描
+`bun pm cache rm` needs `-g`: without it bun refuses to run outside a project that has a `package.json`.
 
-- 每个 Tool 一个线程：定位（probe 子进程 + 默认路径并集）→ 迭代式 `read_dir` → `symlink_metadata` 取大小
-  → 每 256 个条目回报一次 `Msg::Scan{bytes, files}`；结束回报 `done`。
-- 主循环 100 ms tick：`crossterm::event::poll` 处理按键 → drain `mpsc::Receiver<Msg>` → 重绘。
-- 扫描期间表格实时增长；完成后按（分类, 字节降序）排序，选中状态按 Tool 保持。
-- 每次扫描带 `gen` 代号，旧代消息直接丢弃（重新扫描 `r` 时避免串扰）。
+## 4. Scanning
 
-## 5. 清理
+- One job per Tool on a fixed pool of 8 worker threads: locate (probe subprocess ∪ defaults) → iterative `read_dir`
+  → `symlink_metadata` for sizes → `Msg::Scan{bytes, files}` every 256 entries → `done`.
+- Candidates are deduplicated after `canonicalize` (case / separator differences), nested directories are dropped
+  so nothing is counted twice, protected roots are refused.
+- Main loop ticks every 100 ms: `crossterm::event::poll` for keys → drain the `mpsc::Receiver<Msg>` → redraw.
+- The table grows live while scanning; once complete it is sorted by (category, bytes desc) and the cursor is reset.
+- Every scan carries a `generation`; messages from an older generation are dropped (no cross-talk on rescan).
 
-- `c` 启动：按清单顺序逐项处理所选 Tool。
-- `Command`：`spawn` 后每 tick `try_wait`；官方命令无进度 → 进度条脉冲动画 + 已用时；退出码 ≠ 0 记 stderr 摘要。
-- `Delete`：工作线程递归删除，回报 `Msg::Delete{bytes}`；进度条 = 已删字节 / 扫描总量。
-- 每项完成后**重扫**该 Tool 的目录：`freed = before − after`；`errors > 0` 标注「部分文件被占用」。
-- 总进度条 = (已完成项 + 当前项进度) / 所选总数。
-- `Esc`：终止当前子进程 / 置取消标志，完成当前项的重扫后停止；已完成项保留结果。
+## 5. Cleaning
 
-## 6. 状态机 · 布局 · 按键
+- `c` starts: the selected Tools are processed in list order.
+- `Command`: spawned, then `try_wait` on every tick. Official commands report no progress → the bar pulses and the
+  elapsed time is shown. A non-zero exit code records the status and the first stderr line as a `Note::Exit`.
+- `Delete`: a worker thread deletes recursively and reports `Msg::Delete{bytes}`; the bar shows deleted / measured.
+- After each item the directory is **re-measured**: `freed = before − after`; `errors > 0` marks the item *partial*.
+- Overall bar = (finished items + current item progress) / selected items.
+- `Esc`: kills the current process tree (`taskkill /T /F` on Windows, so grandchildren release the stderr pipe),
+  or sets the cancel flag for the delete worker; the current item is re-measured, then it stops. Finished items keep their results.
+
+## 6. State machine · layout · keys
 
 ```mermaid
 stateDiagram-v2
     [*] --> Scanning
-    Scanning --> Idle : 全部 done
-    Idle --> Cleaning : c（有所选）
-    Cleaning --> Idle : 全部完成 / Esc
+    Scanning --> Idle : all done
+    Idle --> Cleaning : c (selection non-empty)
+    Cleaning --> Idle : all done / Esc
     Idle --> Scanning : r
-    Cleaning --> Scanning : r（取消当前后）
+    Cleaning --> Scanning : r (after cancelling the current item)
 ```
 
 ```
-┌ spotless ─ 开发 / AI / 游戏缓存清理 ──── 扫描中 12/28 ─────────────────────┐
-│    Tool             分类    大小      清理方式                 结果           │
-│ ▶ ✓ npm cache       开发    1.2 GiB   npm cache clean --force                 │
-│   ✓ bun cache       开发   812 MiB    bun pm cache rm                          │
-│     cargo registry  开发   2.4 GiB    删除目录              需重新下载          │
-│     yarn cache      开发       —      未安装                                   │
-├──────────────────────────────────────────────────────┬──────────────────────────┤
-│ 清单                                                    │ 详情                     │
-│ [████████████░░░░░░░░░░░░] 3/8 · npm cache · 1.2s        │ 路径 / 文件数 / 风险 / 命令 │
-├──────────────────────────────────────────────────────────┴──────────────────────────┤
-│ ↑/↓ 移动 · space 选择 · a 全选/全不选 · c 清理所选 · r 重新扫描 · q 退出              │
+┌ spotless  developer · AI · gaming cache cleaner            scanning 12/27 · 1.4 GiB found ┐
+│ Detecting installed tools and measuring caches…                                          │
+├──────────────────────────────────────────────────────────────────────────────────────────┤
+│     tool            category   size      clean method               result                │
+│ ▶ ✓  npm cache      dev        1.2 GiB   npm cache clean --force                          │
+│   ✓  bun cache      dev        812 MiB   bun pm cache rm -g                                │
+│      cargo registry dev        2.4 GiB   delete directory contents ↓re-download            │
+│      yarn cache     dev        —         (not installed)                                  │
+├──────────────────────────────────────────────────────────────────────────────────────────┤
+│ cleaning 3/8 · npm · npm cache clean --force · 1.2s                                 38%          │
+└──────────────────────────────────────────────────────────────────────────────────────────┘
+  ↑/↓ move · space select · a select all/none · c clean selected · r rescan · Esc cancel clean · L language · q quit
 ```
 
-按键：`↑/↓` 或 `k/j` 移动；`space` 切换选中；`a` 全选 / 全不选（仅已安装项）；`c` 清理所选；
-`r` 重新扫描；`Esc` 取消清理；`q` 退出（清理中先取消）。
+Keys: `↑/↓` or `k/j` move · `space` toggle · `a` select all / none (installed items) · `c` clean selected ·
+`r` rescan · `Esc` cancel cleaning · `L` switch English ↔ 简体中文 · `q` quit (cancels a running clean first).
 
-## 7. 模块
+## 7. Modules
 
 ```
 src/
-  main.rs      入口：终端初始化 / 恢复、panic hook、事件循环
-  app.rs       App 状态机：Item、Phase、按键处理、tick、清理推进
-  registry.rs  Tool 注册表（分类、路径解析、probe、清理命令、风险）
-  env.rs       Env：home / local / roaming / cache / temp + 相关环境变量快照；exe 解析（PATHEXT）
-  scan.rs      目录遍历（不跟随链接、进度回报）、probe 子进程
-  cleaner.rs   官方命令 spawn / stderr 收集；目录内容递归删除（可取消、进度回报）
-  ui.rs        渲染：表格、详情、进度条、帮助
-  util.rs      字节 / 时长格式化
+  main.rs      entry: terminal init/restore, panic hook, CLI (--lang/--help/--version), event loop
+  app.rs       App state machine: Item, Phase, Cleaning, key handling, message drain, clean progression
+  registry.rs  Tool registry: category, path resolution, probes, official commands, risk
+  env.rs       Env: home / local / roaming / cache / temp + relevant env vars; PATH/PATHEXT executable lookup
+  scan.rs      directory walk (no symlink following, periodic progress, cancellable)
+  cleaner.rs   subprocesses (probe with timeout, Running with stderr collection and tree kill); recursive content deletion (cancellable)
+  i18n.rs      Lang (En/Zh) and every user-visible string
+  ui.rs        rendering: table, details, progress gauge, help
+  util.rs      byte / count / duration formatting
 ```
 
-## 8. 测试策略
+## 8. Testing
 
-- `util::fmt_bytes`：B / KiB / MiB / GiB / TiB 边界。
-- `scan::walk`：临时目录嵌套文件字节数精确；符号链接不计入。
-- `cleaner::delete_contents`：目录内容清空、根目录保留；被占用文件计入 errors。
-- `registry`：每个 Tool 至少解析出一条路径；全部为绝对路径；无盘符根 / 用户目录 / AppData 根。
-- `app` 端到端（无终端）：注入临时目录 Tool → 扫描 → Delete 清理 → `freed == before`、状态回到 Idle。
+- `util::fmt_bytes`: B / KiB / MiB / GiB / TiB boundaries.
+- `scan::walk`: exact byte counts on nested temp files; symlinks / junctions not counted; cancellation stops at once.
+- `cleaner::delete_contents`: contents removed, root kept; locked and read-only files; probe / stderr collection; tree kill.
+- `registry`: every Tool resolves only absolute, non-root paths; env overrides win; names per language.
+- `app` end-to-end without a terminal: temp-dir Tool → scan → Delete → `freed == before`, back to Idle; official command
+  path; failing command recorded as `Note::Exit`; `Esc` cancels within 5 s; `L` toggles the language without touching state.

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2026 Zhao Boqiang
 
-//! 工具注册表：每个缓存条目的分类、路径解析、官方清理命令与风险等级。
+//! Tool registry: category, path resolution, official clean command and risk of every cache entry.
 
 use std::fs;
 use std::path::PathBuf;
@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use crate::cleaner;
 use crate::env::Env;
+use crate::i18n::Lang;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Category {
@@ -19,13 +20,8 @@ pub enum Category {
 }
 
 impl Category {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Dev => "开发",
-            Self::Ai => "AI",
-            Self::Game => "游戏",
-            Self::System => "系统",
-        }
+    pub fn label(self, lang: Lang) -> &'static str {
+        lang.category(self)
     }
 
     pub fn rank(self) -> u8 {
@@ -40,39 +36,27 @@ impl Category {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Risk {
-    /// 可自动重建
+    /// 可自动重建 / rebuilt automatically
     Safe,
-    /// 清理后需要重新下载
+    /// 清理后需要重新下载 / must be re-downloaded after cleaning
     Redownload,
 }
 
 impl Risk {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Safe => "安全 · 可自动重建",
-            Self::Redownload => "需重新下载",
-        }
+    pub fn label(self, lang: Lang) -> &'static str {
+        lang.risk(self)
     }
 }
 
 #[derive(Debug, Clone, Copy)]
 pub enum Clean {
-    /// 官方 CLI：可执行文件为 `Tool::exe`
+    /// 官方 CLI：可执行文件为 `Tool::exe` / official CLI, run `Tool::exe`
     Command(&'static [&'static str]),
-    /// 官方无 CLI：递归删除缓存目录内容，保留目录本身
+    /// 官方无 CLI：递归删除缓存目录内容，保留目录本身 / no official CLI: delete the cache directory's contents
     Delete,
 }
 
-impl Clean {
-    pub fn label(self, exe: &str) -> String {
-        match self {
-            Self::Command(args) => format!("{exe} {}", args.join(" ")),
-            Self::Delete => "删除目录内容".to_string(),
-        }
-    }
-}
-
-/// 官方「打印缓存路径」命令：stdout 每行一个路径
+/// 官方「打印缓存路径」命令：stdout 每行一个路径 / official "print cache path" command, one path per stdout line
 #[derive(Debug, Clone, Copy)]
 pub struct Probe {
     pub args: &'static [&'static str],
@@ -80,19 +64,32 @@ pub struct Probe {
 
 #[derive(Debug, Clone, Copy)]
 pub struct Tool {
-    pub name: &'static str,
+    pub name_en: &'static str,
+    pub name_zh: &'static str,
     pub category: Category,
-    /// PATH 中探测的可执行文件名；空串表示仅按目录探测
+    /// PATH 中探测的可执行文件名；空串表示仅按目录探测 / executable looked up on PATH; empty = directory-only detection
     pub exe: &'static str,
-    /// 候选缓存目录（可含不存在的路径，扫描阶段过滤）
+    /// 候选缓存目录（可含不存在的路径，扫描阶段过滤） / candidate cache dirs (may not exist; filtered while scanning)
     pub dirs: fn(&Env) -> Vec<PathBuf>,
     pub probe: Option<Probe>,
     pub clean: Clean,
     pub risk: Risk,
 }
 
+impl Tool {
+    pub fn name(&self, lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => self.name_en,
+            Lang::Zh => self.name_zh,
+        }
+    }
+}
+
+/// 注册表条目构造器：字段一一对应，参数数量即字段数量
+#[allow(clippy::too_many_arguments)]
 const fn tool(
-    name: &'static str,
+    name_en: &'static str,
+    name_zh: &'static str,
     category: Category,
     exe: &'static str,
     dirs: fn(&Env) -> Vec<PathBuf>,
@@ -101,7 +98,8 @@ const fn tool(
     risk: Risk,
 ) -> Tool {
     Tool {
-        name,
+        name_en,
+        name_zh,
         category,
         exe,
         dirs,
@@ -119,6 +117,7 @@ pub fn registry() -> Vec<Tool> {
     vec![
         tool(
             "npm",
+            "npm",
             Dev,
             "npm",
             npm_dirs,
@@ -129,6 +128,7 @@ pub fn registry() -> Vec<Tool> {
             Safe,
         ),
         tool(
+            "pnpm",
             "pnpm",
             Dev,
             "pnpm",
@@ -141,6 +141,7 @@ pub fn registry() -> Vec<Tool> {
         ),
         tool(
             "yarn",
+            "yarn",
             Dev,
             "yarn",
             yarn_dirs,
@@ -148,8 +149,9 @@ pub fn registry() -> Vec<Tool> {
             Command(&["cache", "clean"]),
             Safe,
         ),
-        // `-g`：不依赖当前目录的 package.json（无 -g 时在项目外执行报错退出）
+        // `-g`：不依赖当前目录的 package.json（无 -g 时在项目外执行报错退出） / works outside a project
         tool(
+            "bun",
             "bun",
             Dev,
             "bun",
@@ -159,6 +161,7 @@ pub fn registry() -> Vec<Tool> {
             Safe,
         ),
         tool(
+            "pip",
             "pip",
             Dev,
             "pip",
@@ -171,6 +174,7 @@ pub fn registry() -> Vec<Tool> {
         ),
         tool(
             "uv",
+            "uv",
             Dev,
             "uv",
             uv_dirs,
@@ -182,6 +186,7 @@ pub fn registry() -> Vec<Tool> {
         ),
         tool(
             "poetry",
+            "poetry",
             Dev,
             "poetry",
             poetry_dirs,
@@ -190,6 +195,7 @@ pub fn registry() -> Vec<Tool> {
             Safe,
         ),
         tool(
+            "conda",
             "conda",
             Dev,
             "conda",
@@ -200,6 +206,7 @@ pub fn registry() -> Vec<Tool> {
         ),
         tool(
             "scoop cache",
+            "scoop 缓存",
             Dev,
             "scoop",
             scoop_dirs,
@@ -208,6 +215,7 @@ pub fn registry() -> Vec<Tool> {
             Safe,
         ),
         tool(
+            "deno",
             "deno",
             Dev,
             "deno",
@@ -218,6 +226,7 @@ pub fn registry() -> Vec<Tool> {
         ),
         tool(
             "go build cache",
+            "go 构建缓存",
             Dev,
             "go",
             go_build_dirs,
@@ -229,6 +238,7 @@ pub fn registry() -> Vec<Tool> {
         ),
         tool(
             "NuGet http cache",
+            "NuGet http 缓存",
             Dev,
             "dotnet",
             nuget_http_dirs,
@@ -238,6 +248,7 @@ pub fn registry() -> Vec<Tool> {
         ),
         tool(
             "JetBrains caches",
+            "JetBrains 缓存",
             Dev,
             "",
             jetbrains_dirs,
@@ -247,6 +258,7 @@ pub fn registry() -> Vec<Tool> {
         ),
         tool(
             "VS Code caches",
+            "VS Code 缓存",
             Dev,
             "code",
             vscode_dirs,
@@ -255,6 +267,7 @@ pub fn registry() -> Vec<Tool> {
             Safe,
         ),
         tool(
+            "cargo registry/git",
             "cargo registry/git",
             Dev,
             "cargo",
@@ -265,6 +278,7 @@ pub fn registry() -> Vec<Tool> {
         ),
         tool(
             "go module cache",
+            "go 模块缓存",
             Dev,
             "go",
             go_mod_dirs,
@@ -276,6 +290,7 @@ pub fn registry() -> Vec<Tool> {
         ),
         tool(
             "NuGet packages",
+            "NuGet packages",
             Dev,
             "dotnet",
             nuget_pkg_dirs,
@@ -285,6 +300,7 @@ pub fn registry() -> Vec<Tool> {
         ),
         tool(
             "gradle caches",
+            "gradle 缓存",
             Dev,
             "gradle",
             gradle_dirs,
@@ -294,6 +310,7 @@ pub fn registry() -> Vec<Tool> {
         ),
         tool(
             "maven repository",
+            "Maven 仓库",
             Dev,
             "mvn",
             maven_dirs,
@@ -303,6 +320,7 @@ pub fn registry() -> Vec<Tool> {
         ),
         tool(
             "Hugging Face hub",
+            "Hugging Face hub",
             Ai,
             "huggingface-cli",
             hf_dirs,
@@ -310,9 +328,28 @@ pub fn registry() -> Vec<Tool> {
             Delete,
             Redownload,
         ),
-        tool("NVIDIA DXCache", Game, "", nv_dx_dirs, None, Delete, Safe),
-        tool("NVIDIA GLCache", Game, "", nv_gl_dirs, None, Delete, Safe),
         tool(
+            "NVIDIA DXCache",
+            "NVIDIA DXCache",
+            Game,
+            "",
+            nv_dx_dirs,
+            None,
+            Delete,
+            Safe,
+        ),
+        tool(
+            "NVIDIA GLCache",
+            "NVIDIA GLCache",
+            Game,
+            "",
+            nv_gl_dirs,
+            None,
+            Delete,
+            Safe,
+        ),
+        tool(
+            "DirectX Shader Cache",
             "DirectX Shader Cache",
             Game,
             "",
@@ -321,8 +358,18 @@ pub fn registry() -> Vec<Tool> {
             Delete,
             Safe,
         ),
-        tool("Steam 下载缓存", Game, "", steam_dirs, None, Delete, Safe),
         tool(
+            "Steam download cache",
+            "Steam 下载缓存",
+            Game,
+            "",
+            steam_dirs,
+            None,
+            Delete,
+            Safe,
+        ),
+        tool(
+            "Steam shader cache",
             "Steam 着色器缓存",
             Game,
             "",
@@ -333,6 +380,7 @@ pub fn registry() -> Vec<Tool> {
         ),
         tool(
             "Epic Games webcache",
+            "Epic Games webcache",
             Game,
             "",
             epic_dirs,
@@ -341,6 +389,7 @@ pub fn registry() -> Vec<Tool> {
             Safe,
         ),
         tool(
+            "Windows temp files",
             "Windows 临时文件",
             System,
             "",
@@ -356,12 +405,12 @@ fn windows_or<T>(w: impl FnOnce() -> T, u: impl FnOnce() -> T) -> T {
     if cfg!(windows) { w() } else { u() }
 }
 
-/// 候选路径仅 Windows 存在
+/// 候选路径仅 Windows 存在 / candidates exist on Windows only
 fn windows_only(dirs: impl FnOnce() -> Vec<PathBuf>) -> Vec<PathBuf> {
     if cfg!(windows) { dirs() } else { vec![] }
 }
 
-/// 列出 `root` 下名称以 `prefix` 开头的子目录
+/// 列出 `root` 下名称以 `prefix` 开头的子目录 / subdirectories of `root` whose name starts with `prefix`
 fn subdirs_matching(root: PathBuf, prefix: &str) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(&root) else {
         return vec![];
@@ -571,6 +620,7 @@ fn d3ds_dirs(e: &Env) -> Vec<PathBuf> {
 }
 
 /// Steam 安装目录：注册表 `HKCU\Software\Valve\Steam\SteamPath`，兜底 `%ProgramFiles(x86)%\Steam`
+/// Steam install dir: registry `HKCU\Software\Valve\Steam\SteamPath`, falling back to `%ProgramFiles(x86)%\Steam`
 fn steam_dir(e: &Env) -> Option<PathBuf> {
     if !cfg!(windows) {
         return None;
@@ -630,24 +680,45 @@ mod tests {
             let dirs = (t.dirs)(&env);
             with_paths += usize::from(!dirs.is_empty());
             for d in &dirs {
-                assert!(d.is_absolute(), "{}: {}", t.name, d.display());
-                assert!(d.parent().is_some(), "{}: 盘符根 {}", t.name, d.display());
-                assert_ne!(d, &env.home, "{}: 用户目录", t.name);
-                assert_ne!(d, &env.local, "{}: AppData 根", t.name);
-                assert_ne!(d, &env.roaming, "{}: AppData 根", t.name);
+                assert!(d.is_absolute(), "{}: {}", t.name_en, d.display());
+                assert!(
+                    d.parent().is_some(),
+                    "{}: drive root {}",
+                    t.name_en,
+                    d.display()
+                );
+                assert_ne!(d, &env.home, "{}: home", t.name_en);
+                assert_ne!(d, &env.local, "{}: AppData root", t.name_en);
+                assert_ne!(d, &env.roaming, "{}: AppData root", t.name_en);
             }
             match t.clean {
-                Clean::Command(args) => assert!(!args.is_empty(), "{}", t.name),
+                Clean::Command(args) => assert!(!args.is_empty(), "{}", t.name_en),
                 Clean::Delete => {}
             }
         }
         // 枚举型条目（JetBrains / Epic / Steam）取决于本机安装；其余静态默认路径在 Windows 上必定有候选
+        // Enumerated entries (JetBrains / Epic / Steam) depend on what is installed; static defaults always have candidates on Windows
         #[cfg(windows)]
         assert!(
             with_paths >= tools.len() - 4,
-            "仅 {with_paths}/{} 个条目解析出路径",
+            "only {with_paths}/{} entries resolved paths",
             tools.len()
         );
+    }
+
+    #[test]
+    fn names_are_per_language() {
+        let tools = registry();
+        let steam = tools
+            .iter()
+            .find(|t| t.name_en == "Steam download cache")
+            .unwrap();
+        assert_eq!(steam.name(Lang::En), "Steam download cache");
+        assert_eq!(steam.name(Lang::Zh), "Steam 下载缓存");
+        let npm = tools.iter().find(|t| t.name_en == "npm").unwrap();
+        assert_eq!(npm.name(Lang::Zh), "npm");
+        assert_eq!(Category::Game.label(Lang::En), "game");
+        assert_eq!(Risk::Redownload.label(Lang::Zh), "需重新下载");
     }
 
     #[test]
@@ -675,7 +746,7 @@ mod tests {
             tmp.path().join("pkgs").to_string_lossy().into_owned(),
         );
         let get = |name: &str, f: fn(&Env) -> Vec<PathBuf>| {
-            registry().into_iter().find(|t| t.name == name).unwrap();
+            registry().into_iter().find(|t| t.name_en == name).unwrap();
             (f)(&env).remove(0)
         };
         assert_eq!(
@@ -695,9 +766,12 @@ mod tests {
     }
 
     #[test]
-    fn clean_label_matches_command() {
-        let npm = registry().into_iter().find(|t| t.name == "npm").unwrap();
-        assert_eq!(npm.clean.label("npm"), "npm cache clean --force");
-        assert_eq!(Clean::Delete.label("cargo"), "删除目录内容");
+    fn clean_delete_text_is_per_language() {
+        assert_eq!(Lang::En.text().clean_delete, "delete directory contents");
+        assert_eq!(Lang::Zh.text().clean_delete, "删除目录内容");
+        assert_eq!(
+            Lang::En.clean_delete_fallback("yarn"),
+            "delete directory contents (yarn not on PATH)"
+        );
     }
 }

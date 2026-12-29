@@ -2,7 +2,11 @@
 name = "spotless"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.88"
 description = "TUI cache cleaner for developer, AI and gaming environments"
+readme = "README.md"
+keywords = ["cache", "cleaner", "tui", "developer-tools"]
+categories = ["command-line-utilities", "development-tools"]
 license = "LicenseRef-MITNC-1.0"
 
 [dependencies]
