@@ -9,19 +9,23 @@ VS Code、Hugging Face、NVIDIA / DirectX / Steam 着色器缓存等 —— 列�
 **逐项通过各工具自己的官方命令**清理，带实时进度条。
 
 ```
-┌ spotless  开发 / AI / 游戏 缓存清理                               24 项 · 共 31.2 GiB · 已选 15 项 13.6 GiB ┐
+┌ spotless  开发 / AI / 游戏 缓存清理                               24 项 · 共 31.2 GiB · 已选 13 项 18.6 GiB ┐
 │ 按 c 清理所选；标「需重新下载」的项默认不选中                                                           │
 ├────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
-│     工具               分类    大小     文件  清理方式                 结果                                 │
+│     工具                 分类   大小     文件  清理方式               结果                                 │
 │ ▶ ✓  pnpm               开发    5.2 GiB  298k  pnpm store prune                                           │
 │   ✓  npm                开发    2.5 GiB   18k  npm cache clean --force                                    │
-│      cargo registry/git 开发    1.6 GiB   59k  删除目录内容 ↓重新下载                                       │
-│      Hugging Face hub   AI     13.4 GiB    48  删除目录内容 ↓重新下载                                       │
-│   ✓  NVIDIA DXCache     游戏    583.3 MiB  222  删除目录内容                                               │
+│   ✓  ▾ cargo registry/git 开发 1.6 GiB  59k  删除 412/1459 个版本                                     │
+│   ✓    ▾ windows              522.8 Mi  3/5                                                           │
+│         0.62.2                117.8 Mi        2026-10-29 最新                                         │
+│   ✓      0.61.3              118.0 Mi        2026-11-11 很久未修改                                    │
+│     ▸ go 模块缓存      开发    1.6 GiB   58k  删除 0/363 个版本                                        │
+│     ▸ Hugging Face hub AI      13.4 GiB    48  删除 0/6 个版本                                        │
+│   ✓  NVIDIA DXCache     游戏    583.3 MiB  222  删除目录内容                                            │
 ├────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
 │ 清理中 2/3 · DirectX Shader Cache · 删除目录内容 · 0.4s                                 67%          │
 └────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
-  ↑/↓ 移动 · space 选择 · a 全选/全不选 · c 清理所选 · r 重新扫描 · Esc 取消清理 · L 切换语言 · q 退出
+  ↑/↓ 移动 · →/← 展开 · space 选择 · a 全选/全不选 · c 清理 · r 重扫 · Esc 取消 · L 语言 · q 退出
 ```
 
 ## 为什么
@@ -39,6 +43,9 @@ VS Code、Hugging Face、NVIDIA / DirectX / Steam 着色器缓存等 —— 列�
   再调用工具自己的「打印缓存路径」命令（`pnpm store path`、`pip cache dir`、`go env GOMODCACHE` …），最后用默认路径。
 - 官方命令以独立子进程运行（`CREATE_NO_WINDOW`，收集 stderr）；`.cmd` 垫片按 `PATHEXT` 解析。
 - 两档风险：**安全**缓存默认选中；**需重新下载**的缓存（cargo registry、Hugging Face hub、NuGet packages …）需手动勾选。
+- 同名多版本的缓存（cargo crate、NuGet 包、go 模块、gradle / maven 构件、Hugging Face 仓库）以**树状**展示：`→` 把工具展开为组、把组展开为版本，
+  每个版本可单独勾选；很久未修改的旧版本默认选中，最新版本保留。
+- 需要重新下载的永远不默认选中：`需重新下载` 的缓存整体不选，crate / 包的最新版本不选，被引用的 Hugging Face 修订没有数据时未引用修订也不选。
 - `Esc` 取消：杀掉整棵进程树（`taskkill /T`），重新测量当前项后停止。
 - 英文与简体中文界面：`--lang zh` 或运行时按 `L`。
 - 单个静态可执行文件，仅两个依赖（`ratatui`、`crossterm`），不需要管理员权限。
@@ -68,7 +75,8 @@ spotless --help
 | 按键 | 作用 |
 |---|---|
 | `↑` `↓` / `k` `j` | 移动光标 |
-| `space` | 切换当前项选中 |
+| `→` `Enter` / `←` | 把工具展开为版本组、把组展开为版本 / 折叠 |
+| `space` | 切换光标所在行：条目（全部版本）、组或单个版本 |
 | `a` | 全选 / 全不选已安装项 |
 | `c` | 逐项清理所选，带进度条 |
 | `r` | 重新扫描 |
@@ -78,6 +86,15 @@ spotless --help
 
 每项清理完成后都会重新测量其目录，所以**结果**列显示的是实际释放的空间。被占用的文件会被计数并跳过，
 该项标记为「部分完成」。
+
+### 默认选择规则
+
+| 缓存类型 | 默认选中？ |
+|---|---|
+| 程序运行时生成的（构建缓存、IDE 缓存、着色器缓存、临时文件、包管理器下载缓存） | 是 |
+| 整体需要重新下载的（cargo registry、Hugging Face hub、NuGet packages、go 模块、gradle、maven） | 否 —— 除非它有多个版本 |
+| 不是同名中最新、**且** 30 天内未修改的版本 | 是（最新版本保留） |
+| 没有任何 `refs/*` 指向的 Hugging Face 修订 | 是，但仅当被引用的修订确有数据 |
 
 ## 支持的缓存
 
@@ -112,7 +129,7 @@ spotless --help
 | Epic Games webcache | — | Delete | 安全 |
 | Windows 临时文件 | — | Delete | 安全 |
 
-完整路径、探测规则与探测命令见 [docs/DESIGN.zh-CN.md](docs/DESIGN.zh-CN.md)。
+完整路径、探测规则、探测命令与多版本树的布局见 [docs/DESIGN.zh-CN.md](docs/DESIGN.zh-CN.md)。
 
 ## 安全
 
@@ -126,7 +143,7 @@ spotless --help
 
 ```sh
 cargo run                                    # 启动 TUI
-cargo test                                   # 34 个单元 / 集成测试，全部在临时目录中运行
+cargo test                                   # 48 个单元 / 集成测试，全部在临时目录中运行
 cargo clippy --all-targets -- -D warnings    # lint，警告视为错误
 cargo fmt --check                            # rustfmt 必须干净
 ```

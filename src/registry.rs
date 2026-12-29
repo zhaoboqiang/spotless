@@ -10,6 +10,7 @@ use std::time::Duration;
 use crate::cleaner;
 use crate::env::Env;
 use crate::i18n::Lang;
+use crate::versions::{self, Grouper};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Category {
@@ -72,6 +73,8 @@ pub struct Tool {
     /// 候选缓存目录（可含不存在的路径，扫描阶段过滤） / candidate cache dirs (may not exist; filtered while scanning)
     pub dirs: fn(&Env) -> Vec<PathBuf>,
     pub probe: Option<Probe>,
+    /// 同名多版本缓存的枚举器；有则按树状展示并按版本清理 / version enumerator for tree view and per-version cleaning
+    pub versions: Option<Grouper>,
     pub clean: Clean,
     pub risk: Risk,
 }
@@ -94,6 +97,7 @@ const fn tool(
     exe: &'static str,
     dirs: fn(&Env) -> Vec<PathBuf>,
     probe: Option<Probe>,
+    versions: Option<Grouper>,
     clean: Clean,
     risk: Risk,
 ) -> Tool {
@@ -104,6 +108,7 @@ const fn tool(
         exe,
         dirs,
         probe,
+        versions,
         clean,
         risk,
     }
@@ -124,6 +129,7 @@ pub fn registry() -> Vec<Tool> {
             Some(Probe {
                 args: &["config", "get", "cache"],
             }),
+            None,
             Command(&["cache", "clean", "--force"]),
             Safe,
         ),
@@ -136,6 +142,7 @@ pub fn registry() -> Vec<Tool> {
             Some(Probe {
                 args: &["store", "path"],
             }),
+            None,
             Command(&["store", "prune"]),
             Safe,
         ),
@@ -145,6 +152,7 @@ pub fn registry() -> Vec<Tool> {
             Dev,
             "yarn",
             yarn_dirs,
+            None,
             None,
             Command(&["cache", "clean"]),
             Safe,
@@ -156,6 +164,7 @@ pub fn registry() -> Vec<Tool> {
             Dev,
             "bun",
             bun_dirs,
+            None,
             None,
             Command(&["pm", "cache", "rm", "-g"]),
             Safe,
@@ -169,6 +178,7 @@ pub fn registry() -> Vec<Tool> {
             Some(Probe {
                 args: &["cache", "dir"],
             }),
+            None,
             Command(&["cache", "purge"]),
             Safe,
         ),
@@ -181,6 +191,7 @@ pub fn registry() -> Vec<Tool> {
             Some(Probe {
                 args: &["cache", "dir"],
             }),
+            None,
             Command(&["cache", "clean"]),
             Safe,
         ),
@@ -190,6 +201,7 @@ pub fn registry() -> Vec<Tool> {
             Dev,
             "poetry",
             poetry_dirs,
+            None,
             None,
             Command(&["cache", "clear", "pypi", "--all"]),
             Safe,
@@ -201,6 +213,7 @@ pub fn registry() -> Vec<Tool> {
             "conda",
             conda_dirs,
             None,
+            None,
             Command(&["clean", "--all", "-y"]),
             Safe,
         ),
@@ -211,6 +224,7 @@ pub fn registry() -> Vec<Tool> {
             "scoop",
             scoop_dirs,
             None,
+            None,
             Command(&["cache", "rm", "*"]),
             Safe,
         ),
@@ -220,6 +234,7 @@ pub fn registry() -> Vec<Tool> {
             Dev,
             "deno",
             deno_dirs,
+            None,
             None,
             Command(&["clean"]),
             Safe,
@@ -233,6 +248,7 @@ pub fn registry() -> Vec<Tool> {
             Some(Probe {
                 args: &["env", "GOCACHE"],
             }),
+            None,
             Command(&["clean", "-cache"]),
             Safe,
         ),
@@ -242,6 +258,7 @@ pub fn registry() -> Vec<Tool> {
             Dev,
             "dotnet",
             nuget_http_dirs,
+            None,
             None,
             Command(&["nuget", "locals", "http-cache", "--clear"]),
             Safe,
@@ -253,6 +270,7 @@ pub fn registry() -> Vec<Tool> {
             "",
             jetbrains_dirs,
             None,
+            None,
             Delete,
             Safe,
         ),
@@ -262,6 +280,7 @@ pub fn registry() -> Vec<Tool> {
             Dev,
             "code",
             vscode_dirs,
+            None,
             None,
             Delete,
             Safe,
@@ -273,6 +292,7 @@ pub fn registry() -> Vec<Tool> {
             "cargo",
             cargo_dirs,
             None,
+            Some(versions::cargo_versions),
             Delete,
             Redownload,
         ),
@@ -285,6 +305,7 @@ pub fn registry() -> Vec<Tool> {
             Some(Probe {
                 args: &["env", "GOMODCACHE"],
             }),
+            Some(versions::go_mod_versions),
             Command(&["clean", "-modcache"]),
             Redownload,
         ),
@@ -295,6 +316,7 @@ pub fn registry() -> Vec<Tool> {
             "dotnet",
             nuget_pkg_dirs,
             None,
+            Some(versions::nuget_versions),
             Command(&["nuget", "locals", "global-packages", "--clear"]),
             Redownload,
         ),
@@ -305,6 +327,7 @@ pub fn registry() -> Vec<Tool> {
             "gradle",
             gradle_dirs,
             None,
+            Some(versions::gradle_versions),
             Delete,
             Redownload,
         ),
@@ -315,6 +338,7 @@ pub fn registry() -> Vec<Tool> {
             "mvn",
             maven_dirs,
             None,
+            Some(versions::maven_versions),
             Delete,
             Redownload,
         ),
@@ -325,6 +349,7 @@ pub fn registry() -> Vec<Tool> {
             "huggingface-cli",
             hf_dirs,
             None,
+            Some(versions::hf_versions),
             Delete,
             Redownload,
         ),
@@ -334,6 +359,7 @@ pub fn registry() -> Vec<Tool> {
             Game,
             "",
             nv_dx_dirs,
+            None,
             None,
             Delete,
             Safe,
@@ -345,6 +371,7 @@ pub fn registry() -> Vec<Tool> {
             "",
             nv_gl_dirs,
             None,
+            None,
             Delete,
             Safe,
         ),
@@ -354,6 +381,7 @@ pub fn registry() -> Vec<Tool> {
             Game,
             "",
             d3ds_dirs,
+            None,
             None,
             Delete,
             Safe,
@@ -365,6 +393,7 @@ pub fn registry() -> Vec<Tool> {
             "",
             steam_dirs,
             None,
+            None,
             Delete,
             Safe,
         ),
@@ -374,6 +403,7 @@ pub fn registry() -> Vec<Tool> {
             Game,
             "",
             steam_shader_dirs,
+            None,
             None,
             Delete,
             Redownload,
@@ -385,6 +415,7 @@ pub fn registry() -> Vec<Tool> {
             "",
             epic_dirs,
             None,
+            None,
             Delete,
             Safe,
         ),
@@ -394,6 +425,7 @@ pub fn registry() -> Vec<Tool> {
             System,
             "",
             temp_dirs,
+            None,
             None,
             Delete,
             Safe,

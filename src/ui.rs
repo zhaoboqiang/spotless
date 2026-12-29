@@ -7,10 +7,11 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Cell, Gauge, Paragraph, Row, Table, TableState, Wrap};
 
-use crate::app::{App, Cleaning, Item, Phase, Status, Step};
+use crate::app::{App, Cleaning, Item, Phase, RowRef, Status, Step};
 use crate::i18n::Lang;
 use crate::registry::{Clean, Risk};
-use crate::util::{fmt_bytes, fmt_count, fmt_duration};
+use crate::util::{fmt_bytes, fmt_count, fmt_date, fmt_duration};
+use crate::versions::{Group, Policy, Version, is_old};
 
 fn dim() -> Style {
     Style::new().fg(Color::DarkGray)
@@ -18,6 +19,10 @@ fn dim() -> Style {
 
 fn accent() -> Style {
     Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+}
+
+fn marker(selected: bool) -> Cell<'static> {
+    Cell::from(Span::styled(if selected { "✓" } else { " " }, accent()))
 }
 
 /// 左右两端对齐的一行：`left` + 空白填充 + `right` / one line with `left` and `right` pinned to the edges
@@ -109,6 +114,9 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
 
 /// 清单列里的简短方式文本 / short method text for the list column
 fn method_short(it: &Item, lang: Lang) -> String {
+    if let Some(tree) = &it.tree {
+        return lang.delete_versions(tree.selected_count(), tree.total_count());
+    }
     match it.effective_clean() {
         Clean::Command(args) => format!("{} {}", it.tool.exe, args.join(" ")),
         Clean::Delete => lang.text().clean_delete.to_string(),
@@ -117,6 +125,13 @@ fn method_short(it: &Item, lang: Lang) -> String {
 
 /// 详情面板里的完整方式文本 / full method text for the details panel
 fn method_long(it: &Item, lang: Lang) -> String {
+    if let Some(tree) = &it.tree {
+        let official = match it.tool.clean {
+            Clean::Command(args) => format!("{} {}", it.tool.exe, args.join(" ")),
+            Clean::Delete => String::new(),
+        };
+        return lang.detail_tree_method(tree.selected_count(), tree.total_count(), &official);
+    }
     match it.effective_clean() {
         Clean::Command(args) => format!("{} {}", it.tool.exe, args.join(" ")),
         Clean::Delete => {
@@ -149,7 +164,7 @@ fn result_cell(it: &Item, lang: Lang) -> (String, Style) {
     }
 }
 
-fn row(it: &Item, lang: Lang) -> Row<'static> {
+fn item_row(it: &Item, expanded: bool, lang: Lang) -> Row<'static> {
     let installed = it.installed();
     let base = if installed { Style::new() } else { dim() };
     let size = if !installed {
@@ -164,9 +179,20 @@ fn row(it: &Item, lang: Lang) -> Row<'static> {
     } else {
         String::new()
     };
+    let name = Line::from(vec![
+        Span::styled(
+            if it.tree.is_some() {
+                if expanded { "▾ " } else { "▸ " }
+            } else {
+                ""
+            },
+            accent(),
+        ),
+        Span::styled(it.tool.name(lang), base),
+    ]);
     let method = Line::from(vec![
         Span::styled(method_short(it, lang), base),
-        if it.tool.risk == Risk::Redownload {
+        if it.tool.risk == Risk::Redownload && it.tree.is_none() {
             Span::styled(
                 lang.text().redownload_marker,
                 Style::new().fg(Color::Yellow),
@@ -177,14 +203,98 @@ fn row(it: &Item, lang: Lang) -> Row<'static> {
     ]);
     let (result, result_style) = result_cell(it, lang);
     Row::new([
-        Cell::from(Span::styled(if it.selected { "✓" } else { " " }, accent())),
-        Cell::from(Span::styled(it.tool.name(lang), base)),
+        marker(it.selected),
+        Cell::from(name),
         Cell::from(Span::styled(it.tool.category.label(lang), dim())),
         Cell::from(Span::styled(size, base)),
         Cell::from(Span::styled(files, dim())),
         Cell::from(method),
         Cell::from(Span::styled(result, result_style)),
     ])
+}
+
+fn group_row(group: &Group, expanded: bool) -> Row<'static> {
+    let selected = group.selected_count();
+    Row::new([
+        marker(selected > 0),
+        Cell::from(Line::from(vec![
+            Span::styled(if expanded { "  ▾ " } else { "  ▸ " }, accent()),
+            Span::raw(group.name.clone()),
+        ])),
+        Cell::from(""),
+        Cell::from(fmt_bytes(group.bytes())),
+        Cell::from(Span::styled(
+            format!("{selected}/{}", group.versions.len()),
+            dim(),
+        )),
+        Cell::from(""),
+        Cell::from(""),
+    ])
+}
+
+/// 版本标记：被引用 / 最新 / 很久未修改 / 近期
+fn version_flag(v: &Version, policy: Policy, is_newest: bool, lang: Lang) -> &'static str {
+    let t = lang.text();
+    if v.referenced {
+        t.v_referenced
+    } else if policy == Policy::KeepNewest && is_newest {
+        t.v_newest
+    } else if is_old(v.modified, std::time::SystemTime::now()) {
+        t.v_stale
+    } else {
+        t.v_recent
+    }
+}
+
+/// 版本显示名：Hugging Face 的 40 位 sha 缩成 7 位 / short display name: 40-char shas become 7 chars
+fn version_label(v: &Version, policy: Policy) -> String {
+    if policy == Policy::ReferencedOnly && v.name.len() > 12 {
+        v.name[..7].to_string()
+    } else {
+        v.name.clone()
+    }
+}
+
+fn version_row(v: &Version, policy: Policy, is_newest: bool, lang: Lang) -> Row<'static> {
+    let modified = v.modified.map(fmt_date).unwrap_or_default();
+    let flag = Span::styled(
+        version_flag(v, policy, is_newest, lang),
+        if v.selected {
+            Style::new().fg(Color::Yellow)
+        } else {
+            dim()
+        },
+    );
+    Row::new([
+        marker(v.selected),
+        Cell::from(Line::from(vec![
+            Span::raw("    "),
+            Span::raw(version_label(v, policy)),
+        ])),
+        Cell::from(""),
+        Cell::from(fmt_bytes(v.bytes)),
+        Cell::from(""),
+        Cell::from(Line::from(vec![
+            Span::styled(modified, dim()),
+            Span::raw(" "),
+            flag,
+        ])),
+        Cell::from(""),
+    ])
+}
+
+fn table_row(app: &App, row: RowRef) -> Row<'static> {
+    match row {
+        RowRef::Item(i) => item_row(&app.items[i], app.expanded.contains(&(i, None)), app.lang),
+        RowRef::Group(i, g) => match &app.items[i].tree {
+            Some(tree) => group_row(&tree.groups[g], app.expanded.contains(&(i, Some(g)))),
+            None => Row::new(["", "", "", "", "", "", ""]),
+        },
+        RowRef::Version(i, g, v) => match &app.items[i].tree {
+            Some(tree) => version_row(&tree.groups[g].versions[v], tree.policy, v == 0, app.lang),
+            None => Row::new(["", "", "", "", "", "", ""]),
+        },
+    }
 }
 
 fn draw_table(f: &mut Frame, area: Rect, app: &App) {
@@ -199,23 +309,25 @@ fn draw_table(f: &mut Frame, area: Rect, app: &App) {
         t.col_result,
     ])
     .style(Style::new().add_modifier(Modifier::BOLD));
-    let rows: Vec<Row> = app.items.iter().map(|it| row(it, app.lang)).collect();
+    let rows = app.rows();
+    let table_rows: Vec<Row> = rows.iter().map(|r| table_row(app, *r)).collect();
     // 70% of 120 cols = 76 cells for 7 columns (+1 spacing each); wider terminals grow the two Min columns
     let widths = [
         Constraint::Length(2),
-        Constraint::Min(18),
+        Constraint::Min(22),
         Constraint::Length(8),
         Constraint::Length(10),
         Constraint::Length(6),
-        Constraint::Min(21),
+        Constraint::Min(17),
         Constraint::Length(11),
     ];
-    let table = Table::new(rows, widths)
+    let table = Table::new(table_rows, widths)
         .header(header)
         .block(Block::bordered().title(t.list_title))
         .row_highlight_style(Style::new().bg(Color::DarkGray))
         .highlight_symbol("▶ ");
-    let mut state = TableState::default().with_selected(app.items.first().map(|_| app.cursor));
+    let mut state =
+        TableState::default().with_selected((app.cursor < rows.len()).then_some(app.cursor));
     f.render_stateful_widget(table, area, &mut state);
 }
 
@@ -228,13 +340,7 @@ fn status_label(s: Status, lang: Lang) -> &'static str {
     }
 }
 
-fn draw_detail(f: &mut Frame, area: Rect, app: &App) {
-    let lang = app.lang;
-    let block = Block::bordered().title(lang.text().detail_title);
-    let Some(it) = app.items.get(app.cursor) else {
-        f.render_widget(Paragraph::new("—").block(block), area);
-        return;
-    };
+fn item_lines(it: &Item, lang: Lang, lines: &mut Vec<Line<'_>>) {
     let installed = it.installed();
     let size = if !installed {
         "—".to_string()
@@ -243,22 +349,25 @@ fn draw_detail(f: &mut Frame, area: Rect, app: &App) {
     } else {
         fmt_bytes(it.bytes)
     };
-    let mut lines = vec![
-        Line::from(Span::styled(it.tool.name(lang), accent())),
-        Line::from(
-            lang.detail_category_risk(it.tool.category.label(lang), it.tool.risk.label(lang)),
+    lines.push(Line::from(Span::styled(it.tool.name(lang), accent())));
+    lines.push(Line::from(lang.detail_category_risk(
+        it.tool.category.label(lang),
+        it.tool.risk.label(lang),
+    )));
+    lines.push(Line::from(lang.detail_size_files(
+        &size,
+        &fmt_count(it.files),
+        it.errors,
+    )));
+    lines.push(Line::from(lang.detail_method(&method_long(it, lang))));
+    lines.push(Line::from(
+        lang.detail_exe(
+            &it.exe
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "—".into()),
         ),
-        Line::from(lang.detail_size_files(&size, &fmt_count(it.files), it.errors)),
-        Line::from(lang.detail_method(&method_long(it, lang))),
-        Line::from(
-            lang.detail_exe(
-                &it.exe
-                    .as_ref()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| "—".into()),
-            ),
-        ),
-    ];
+    ));
     if !it.dirs.is_empty() {
         lines.push(Line::from(Span::styled(lang.text().detail_paths, dim())));
         lines.extend(
@@ -281,6 +390,52 @@ fn draw_detail(f: &mut Frame, area: Rect, app: &App) {
             )));
         }
     }
+}
+
+fn draw_detail(f: &mut Frame, area: Rect, app: &App) {
+    let lang = app.lang;
+    let block = Block::bordered().title(lang.text().detail_title);
+    let mut lines: Vec<Line<'_>> = vec![];
+    match app.rows().get(app.cursor).copied() {
+        Some(RowRef::Item(i)) => item_lines(&app.items[i], lang, &mut lines),
+        Some(RowRef::Group(i, g)) => {
+            if let Some(group) = app.items[i].tree.as_ref().and_then(|t| t.groups.get(g)) {
+                lines.push(Line::from(Span::styled(group.name.clone(), accent())));
+                lines.push(Line::from(lang.detail_group(
+                    group.selected_count(),
+                    group.versions.len(),
+                    &fmt_bytes(group.bytes()),
+                )));
+            }
+        }
+        Some(RowRef::Version(i, g, v)) => {
+            if let Some(tree) = &app.items[i].tree
+                && let Some(version) = tree.groups.get(g).and_then(|gr| gr.versions.get(v))
+            {
+                lines.push(Line::from(Span::styled(version.name.clone(), accent())));
+                lines.push(Line::from(Span::styled(
+                    group_name(&app.items[i], g),
+                    Style::new().fg(Color::Yellow),
+                )));
+                lines.push(Line::from(lang.detail_version(
+                    &fmt_bytes(version.bytes),
+                    &version.modified.map(fmt_date).unwrap_or_default(),
+                    version_flag(version, tree.policy, v == 0, lang),
+                )));
+                lines.push(Line::from(Span::styled(lang.text().detail_paths, dim())));
+                lines.extend(
+                    version
+                        .paths
+                        .iter()
+                        .map(|p| Line::from(format!("  {}", p.display()))),
+                );
+            }
+        }
+        None => {}
+    }
+    if lines.is_empty() {
+        lines.push(Line::from("—"));
+    }
     f.render_widget(
         Paragraph::new(lines)
             .block(block)
@@ -289,8 +444,16 @@ fn draw_detail(f: &mut Frame, area: Rect, app: &App) {
     );
 }
 
-/// 当前项进度：命令无进度 → 脉冲；删除 → 已删 / 总量；重扫 → 完成
-/// current item progress: commands pulse, deletes show deleted / total, rescans count as done
+fn group_name(it: &Item, g: usize) -> String {
+    it.tree
+        .as_ref()
+        .and_then(|t| t.groups.get(g))
+        .map(|gr| gr.name.clone())
+        .unwrap_or_default()
+}
+
+/// 当前项进度：命令无进度 → 脉冲；删除 → 已删 / 所选版本量；重扫 → 完成
+/// current item progress: commands pulse, deletes show deleted / selected bytes, rescans count as done
 fn current_fraction(c: &Cleaning, ticks: u64) -> f64 {
     match &c.step {
         Step::Command { .. } => 0.5 + 0.5 * (ticks as f64 / 3.0).sin(),

@@ -9,6 +9,7 @@ mod registry;
 mod scan;
 mod ui;
 mod util;
+mod versions;
 
 use std::io;
 use std::process::ExitCode;

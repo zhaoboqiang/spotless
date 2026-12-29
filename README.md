@@ -10,19 +10,23 @@ Steam shader caches and more — shows how much space each one takes, then clean
 **through each tool's own official command**, one by one, with a live progress bar.
 
 ```
-┌ spotless  developer · AI · gaming cache cleaner          24 installed · 31.2 GiB total · 15 selected 13.6 GiB ┐
+┌ spotless  developer · AI · gaming cache cleaner          24 installed · 31.2 GiB total · 13 selected 18.6 GiB ┐
 │ c cleans the selected items; items marked re-download are off by default                               │
 ├─────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
-│     tool               category    size   files  clean method               result                          │
-│ ▶ ✓  pnpm               dev        5.2 GiB  298k  pnpm store prune                                          │
-│   ✓  npm                dev        2.5 GiB   18k  npm cache clean --force                                   │
-│      cargo registry/git dev        1.6 GiB   59k  delete directory contents ↓re-download                     │
-│      Hugging Face hub   AI        13.4 GiB    48  delete directory contents ↓re-download                     │
-│   ✓  NVIDIA DXCache     game      583.3 MiB  222  delete directory contents                                 │
+│     tool               category size     files  clean method               result                          │
+│ ▶ ✓  pnpm               dev      5.2 GiB  298k  pnpm store prune                                          │
+│   ✓  npm                dev      2.5 GiB   18k  npm cache clean --force                                   │
+│   ✓  ▾ cargo registry/git dev 1.6 GiB  59k  delete 412/1459 versions                                   │
+│   ✓    ▾ windows              522.8 Mi  3/5                                                            │
+│         0.62.2                117.8 Mi        2026-10-29 newest                                         │
+│   ✓      0.61.3              118.0 Mi        2026-11-11 stale                                          │
+│     ▸ go module cache  dev      1.6 GiB   58k  delete 0/363 versions                                    │
+│     ▸ Hugging Face hub AI      13.4 GiB    48  delete 0/6 versions                                     │
+│   ✓  NVIDIA DXCache     game      583.3 MiB  222  delete directory contents                              │
 ├─────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
 │ cleaning 2/3 · DirectX Shader Cache · delete directory contents · 0.4s                          67%      │
 └─────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
-  ↑/↓ move · space select · a select all/none · c clean selected · r rescan · Esc cancel clean · L language · q quit
+  ↑/↓ move · →/← expand · space select · a all/none · c clean · r rescan · Esc cancel · L language · q quit
 ```
 
 ## Why
@@ -42,6 +46,11 @@ Steam shader caches and more — shows how much space each one takes, then clean
 - Official commands run detached (`CREATE_NO_WINDOW`, stderr captured); `.cmd` shims are resolved through `PATHEXT`.
 - Two risk levels: **safe** caches are preselected; **re-download** caches (cargo registry, Hugging Face hub, NuGet
   packages, …) are opt-in.
+- Caches that hold many versions of the same name (cargo crates, NuGet packages, go modules, gradle / maven artifacts,
+  Hugging Face repos) are shown as a **tree**: `→` expands a tool into its groups and a group into its versions, each
+  version can be toggled individually, and old versions are preselected while the newest one is kept.
+- What needs a download is never preselected: not `re-download` caches as a whole, not the newest version of a crate or
+  package, and not a Hugging Face revision when the referenced one holds no data.
 - Cancel with `Esc`: the current process tree is killed (`taskkill /T`), the current item is re-measured, then it stops.
 - English and 简体中文 interface: `--lang zh` or press `L`.
 - Single static binary, two dependencies (`ratatui`, `crossterm`), no elevated rights.
@@ -71,7 +80,8 @@ spotless --help
 | Key | Action |
 |---|---|
 | `↑` `↓` / `k` `j` | move the cursor |
-| `space` | toggle the current item |
+| `→` `Enter` / `←` | expand / collapse a tool into its version groups and a group into its versions |
+| `space` | toggle the row under the cursor: an item (all its versions), a group or a single version |
 | `a` | select all / none of the installed items |
 | `c` | clean the selected items, one by one, with a progress bar |
 | `r` | rescan |
@@ -81,6 +91,15 @@ spotless --help
 
 After each item is cleaned its directory is re-measured, so the **result** column shows the space actually freed.
 Files that are in use are counted and skipped; the item is then marked *partial*.
+
+### Default selection
+
+| Kind of cache | Preselected? |
+|---|---|
+| Generated while programs run (build caches, IDE caches, shader caches, temp files, package-manager download caches) | yes |
+| Must be downloaded again as a whole (`cargo registry`, Hugging Face hub, NuGet packages, go modules, gradle, maven) | no — unless it has versions |
+| A version that is not the newest one of its name **and** was not modified within 30 days | yes (the newest version is kept) |
+| A Hugging Face revision that no `refs/*` entry points to | yes, but only if the referenced revision actually holds data |
 
 ## Supported caches
 
@@ -116,7 +135,7 @@ Windows paths are primary; Linux and macOS default locations are included for th
 | Epic Games webcache | — | Delete | safe |
 | Windows temp files | — | Delete | safe |
 
-Exact paths, detection rules and the probe commands are listed in [docs/DESIGN.md](docs/DESIGN.md).
+Exact paths, detection rules, probes and the version-tree layouts are listed in [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Safety
 
@@ -131,7 +150,7 @@ Exact paths, detection rules and the probe commands are listed in [docs/DESIGN.m
 
 ```sh
 cargo run                                    # start the TUI
-cargo test                                   # 34 unit/integration tests, all on temp dirs
+cargo test                                   # 48 unit/integration tests, all on temp dirs
 cargo clippy --all-targets -- -D warnings    # lint, warnings are errors
 cargo fmt --check                            # rustfmt must be clean
 ```

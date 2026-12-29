@@ -36,10 +36,11 @@ src/
   registry.rs  Tool registry: category, path resolution (env vars first), probes, official commands, risk
   env.rs       Env snapshot (home / local / roaming / cache / temp + relevant vars), PATH/PATHEXT executable lookup
   scan.rs      directory size walk (no symlink/junction following, periodic progress, cancellable)
-  cleaner.rs   subprocesses (probe with timeout, Running with stderr collection and process-tree kill), recursive content deletion (cancellable)
+  cleaner.rs   subprocesses (probe with timeout, Running with stderr collection and process-tree kill), content / path deletion (cancellable)
+  versions.rs  version trees: groupers for the six layouts, sizing (walk / blob links), ordering, default-selection policies, blob sweep
   i18n.rs      Lang (En/Zh) and every user-visible string
-  ui.rs        rendering: table, details, progress gauge, help
-  util.rs      byte / count / duration formatting
+  ui.rs        rendering: table with tree rows (item / group / version), details, progress gauge, help
+  util.rs      byte / count / duration / date formatting
 ```
 
 ## Conventions and invariants
@@ -48,7 +49,11 @@ src/
   roots are refused at scan time (`is_protected`).
 - Official commands resolve their executable through `PATHEXT`; when it is not on PATH the item degrades to
   "delete directory contents". The delete strategy always keeps the directory itself.
-- `Clean::Command` is only for official CLIs; `Risk::Redownload` items are never preselected.
+- `Clean::Command` is only for official CLIs; `Risk::Redownload` items are never preselected — unless the item has a
+  version tree, in which case the per-version policy in `versions.rs` decides (`KeepNewest`: old non-newest versions only;
+  `ReferencedOnly`: unreferenced Hugging Face revisions only when the referenced one holds data). Tree items are always
+  cleaned by deleting version paths, never through the all-or-nothing official command.
+- `OLD_VERSION_AGE` (30 days) is the only "very old" threshold; changing it means changing the README and DESIGN tables too.
 - The main thread never blocks: scanning / deletion / probes run on worker threads and report through `mpsc::Msg`;
   child processes are polled with `try_wait`.
 - State is language-neutral: `App.status` is a `StatusMsg`, failure reasons are `Note` variants; text is produced at

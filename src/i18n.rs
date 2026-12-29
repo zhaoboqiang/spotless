@@ -32,6 +32,10 @@ pub struct Strings {
     pub clean_delete_no_cli: &'static str,
     pub detail_paths: &'static str,
     pub detail_last: &'static str,
+    pub v_referenced: &'static str,
+    pub v_newest: &'static str,
+    pub v_stale: &'static str,
+    pub v_recent: &'static str,
     pub help: &'static str,
     pub idle_hint_selected: &'static str,
     pub idle_hint_none: &'static str,
@@ -61,7 +65,11 @@ static EN: Strings = Strings {
     clean_delete_no_cli: "delete directory contents (no official CLI)",
     detail_paths: "paths",
     detail_last: "last result",
-    help: "↑/↓ move · space select · a select all/none · c clean selected · r rescan · Esc cancel clean · L language · q quit",
+    v_referenced: "referenced",
+    v_newest: "newest",
+    v_stale: "stale",
+    v_recent: "recent",
+    help: "↑/↓ move · →/← expand · space select · a all/none · c clean · r rescan · Esc cancel · L language · q quit",
     idle_hint_selected: "c starts cleaning",
     idle_hint_none: "space selects items to clean",
     status_nothing_selected: "nothing selected to clean",
@@ -90,7 +98,11 @@ static ZH: Strings = Strings {
     clean_delete_no_cli: "删除目录内容（官方无 CLI）",
     detail_paths: "路径",
     detail_last: "上次结果",
-    help: "↑/↓ 移动 · space 选择 · a 全选/全不选 · c 清理所选 · r 重新扫描 · Esc 取消清理 · L 切换语言 · q 退出",
+    v_referenced: "被引用",
+    v_newest: "最新",
+    v_stale: "很久未修改",
+    v_recent: "近期",
+    help: "↑/↓ 移动 · →/← 展开 · space 选择 · a 全选/全不选 · c 清理 · r 重扫 · Esc 取消 · L 语言 · q 退出",
     idle_hint_selected: "按 c 开始清理",
     idle_hint_none: "space 选择要清理的项",
     status_nothing_selected: "没有选中可清理的项",
@@ -262,6 +274,39 @@ impl Lang {
 
     pub fn result_partial(self, freed: &str, errors: u32) -> String {
         format!("-{freed} ⚠{errors}")
+    }
+
+    pub fn delete_versions(self, selected: usize, total: usize) -> String {
+        match self {
+            Lang::En => format!("delete {selected}/{total} versions"),
+            Lang::Zh => format!("删除 {selected}/{total} 个版本"),
+        }
+    }
+
+    /// 多版本条目的方式：按版本删除；`official` 非空时提示官方命令会清空全部 / tree items delete per version
+    pub fn detail_tree_method(self, selected: usize, total: usize, official: &str) -> String {
+        let head = self.delete_versions(selected, total);
+        match (self, official.is_empty()) {
+            (_, true) => head,
+            (Lang::En, false) => {
+                format!("{head} · official command removes everything: {official}")
+            }
+            (Lang::Zh, false) => format!("{head} · 官方命令会清空全部：{official}"),
+        }
+    }
+
+    pub fn detail_group(self, selected: usize, total: usize, bytes: &str) -> String {
+        match self {
+            Lang::En => format!("versions {selected}/{total} selected · {bytes}"),
+            Lang::Zh => format!("版本 {selected}/{total} 已选 · {bytes}"),
+        }
+    }
+
+    pub fn detail_version(self, bytes: &str, date: &str, flag: &str) -> String {
+        match self {
+            Lang::En => format!("size {bytes} · modified {date} · {flag}"),
+            Lang::Zh => format!("大小 {bytes} · 修改于 {date} · {flag}"),
+        }
     }
 
     pub fn note_spawn(self, exe: &str, error: &str) -> String {

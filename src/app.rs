@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2026 Zhao Boqiang
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -18,6 +18,7 @@ use crate::i18n::Lang;
 use crate::registry::{Clean, Risk, Tool};
 use crate::scan;
 use crate::util::fmt_bytes;
+use crate::versions::{self, Sizing, Tree};
 
 /// 主循环 tick
 pub const TICK: Duration = Duration::from_millis(100);
@@ -94,6 +95,8 @@ pub struct Item {
     pub scanned: bool,
     pub selected: bool,
     pub outcome: Option<Outcome>,
+    /// 同名多版本缓存（有则按版本选择与清理） / same-name versions, selected and cleaned per version
+    pub tree: Option<Tree>,
 }
 
 impl Item {
@@ -108,6 +111,7 @@ impl Item {
             scanned: false,
             selected: false,
             outcome: None,
+            tree: None,
         }
     }
 
@@ -120,19 +124,42 @@ impl Item {
         self.scanned = false;
         self.selected = false;
         self.outcome = None;
+        self.tree = None;
     }
 
     pub fn installed(&self) -> bool {
         self.exe.is_some() || !self.dirs.is_empty()
     }
 
-    /// 实际采用的清理策略：官方命令需要可执行文件在 PATH 中，否则退化为删除目录内容
+    /// 所选项占用的字节：多版本条目只计所选版本 / bytes backing the selection (selected versions only for trees)
+    pub fn selected_bytes(&self) -> u64 {
+        self.tree
+            .as_ref()
+            .map_or(self.bytes, |t| t.selected_bytes())
+    }
+
+    /// 是否全部选中（`a` 键的判断依据） / every cleanable unit selected
+    pub fn is_fully_selected(&self) -> bool {
+        self.tree
+            .as_ref()
+            .map_or(self.selected, |t| t.all_selected())
+    }
+
+    /// 实际采用的清理策略：多版本条目按版本删除；官方命令需要可执行文件在 PATH 中，否则退化为删除目录内容
     pub fn effective_clean(&self) -> Clean {
         match self.tool.clean {
-            Clean::Command(_) if self.exe.is_some() => self.tool.clean,
+            Clean::Command(_) if self.exe.is_some() && self.tree.is_none() => self.tool.clean,
             _ => Clean::Delete,
         }
     }
+}
+
+/// 清单中的一行：条目、版本组或版本 / one row of the list: item, version group or version
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowRef {
+    Item(usize),
+    Group(usize, usize),
+    Version(usize, usize, usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,7 +179,10 @@ pub struct Cleaning {
     pub queue: Vec<usize>,
     pub pos: usize,
     pub item_started: Instant,
+    /// 进度条分母：条目总量或多版本条目所选版本量 / progress denominator
     pub before: u64,
+    /// 清理前的条目总量，用于计算实际释放 / item total before cleaning, for the freed figure
+    pub item_total_before: u64,
     pub deleted: u64,
     pub item_errors: u32,
     pub item_note: Option<Note>,
@@ -177,6 +207,12 @@ enum Msg {
         errors: u32,
         done: bool,
     },
+    /// 多版本树已枚举并测量；`None` 表示没有版本 / the version tree was measured; `None` = no versions
+    Tree {
+        generation: u64,
+        id: usize,
+        tree: Option<Tree>,
+    },
     Delete {
         generation: u64,
         id: usize,
@@ -198,6 +234,8 @@ pub struct App {
     pub cleaning: Option<Cleaning>,
     pub lang: Lang,
     pub status: Option<StatusMsg>,
+    /// 已展开的 (条目, 版本组)；组为 None 表示条目本身 / expanded (item, group) nodes
+    pub expanded: HashSet<(usize, Option<usize>)>,
     pub ticks: u64,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
@@ -219,6 +257,7 @@ impl App {
             cleaning: None,
             lang,
             status: None,
+            expanded: HashSet::new(),
             ticks: 0,
             tx,
             rx,
@@ -237,6 +276,7 @@ impl App {
         self.pending = self.items.len();
         self.phase = Phase::Scanning;
         self.status = None;
+        self.expanded.clear();
         let jobs: Vec<usize> = (0..self.items.len()).collect();
         spawn_scan(
             jobs,
@@ -257,7 +297,26 @@ impl App {
         self.items
             .iter()
             .filter(|i| i.selected)
-            .fold((0, 0), |(n, b), i| (n + 1, b + i.bytes))
+            .fold((0, 0), |(n, b), i| (n + 1, b + i.selected_bytes()))
+    }
+
+    /// 当前可见的清单行（展开的树节点插入其中） / visible rows, with expanded tree nodes interleaved
+    pub fn rows(&self) -> Vec<RowRef> {
+        let mut rows = Vec::with_capacity(self.items.len());
+        for (i, it) in self.items.iter().enumerate() {
+            rows.push(RowRef::Item(i));
+            if let Some(tree) = &it.tree
+                && self.expanded.contains(&(i, None))
+            {
+                for (g, group) in tree.groups.iter().enumerate() {
+                    rows.push(RowRef::Group(i, g));
+                    if self.expanded.contains(&(i, Some(g))) {
+                        rows.extend((0..group.versions.len()).map(|v| RowRef::Version(i, g, v)));
+                    }
+                }
+            }
+        }
+        rows
     }
 
     /// 底部状态栏文本（空表示无消息）
@@ -322,6 +381,17 @@ impl App {
                         ScanKind::Post => self.on_post_scan(id, bytes, errors),
                     }
                 }
+                Msg::Tree {
+                    generation,
+                    id,
+                    tree,
+                } if generation == self.generation => {
+                    let it = &mut self.items[id];
+                    it.tree = tree;
+                    if it.tree.is_some() {
+                        it.selected = it.tree.as_ref().is_some_and(|t| t.any_selected());
+                    }
+                }
                 Msg::Delete {
                     generation,
                     id,
@@ -348,8 +418,13 @@ impl App {
 
     fn on_scan_complete(&mut self) {
         for it in &mut self.items {
-            it.selected = it.installed() && it.bytes > 0 && it.tool.risk == Risk::Safe;
+            it.selected = match &it.tree {
+                // 多版本条目的默认选择由版本策略决定（扫描线程已应用）
+                Some(tree) => tree.any_selected(),
+                None => it.installed() && it.bytes > 0 && it.tool.risk == Risk::Safe,
+            };
         }
+        self.expanded.clear();
         self.items.sort_by(|a, b| {
             a.tool
                 .category
@@ -378,7 +453,10 @@ impl App {
             KeyCode::Char('l') => self.lang = self.lang.toggle(),
             KeyCode::Up | KeyCode::Char('k') => self.move_cursor(-1),
             KeyCode::Down | KeyCode::Char('j') => self.move_cursor(1),
-            KeyCode::Char(' ') if self.phase == Phase::Idle => self.toggle_current(),
+            KeyCode::Right if self.phase == Phase::Idle => self.expand_current(Some(true)),
+            KeyCode::Left if self.phase == Phase::Idle => self.expand_current(Some(false)),
+            KeyCode::Enter if self.phase == Phase::Idle => self.expand_current(None),
+            KeyCode::Char(' ') if self.phase == Phase::Idle => self.toggle_current_row(),
             KeyCode::Char('a') if self.phase == Phase::Idle => self.toggle_all(),
             KeyCode::Char('c') if self.phase == Phase::Idle => self.start_clean(),
             KeyCode::Char('r') if self.phase == Phase::Idle => self.start_scan(),
@@ -388,20 +466,82 @@ impl App {
     }
 
     fn move_cursor(&mut self, delta: isize) {
-        if self.items.is_empty() {
+        let n = self.rows().len();
+        if n == 0 {
             return;
         }
-        let n = self.items.len() as isize;
-        self.cursor = (self.cursor as isize + delta).clamp(0, n - 1) as usize;
+        self.cursor = (self.cursor as isize + delta).clamp(0, n as isize - 1) as usize;
     }
 
-    fn toggle_current(&mut self) {
-        if let Some(it) = self.items.get_mut(self.cursor)
-            && it.installed()
-        {
-            it.selected = !it.selected;
+    fn clamp_cursor(&mut self) {
+        let n = self.rows().len();
+        if self.cursor >= n {
+            self.cursor = n.saturating_sub(1);
+        }
+    }
+
+    /// 展开 / 折叠光标处的条目或版本组；`None` 为切换 / expand or collapse the node under the cursor
+    fn expand_current(&mut self, open: Option<bool>) {
+        let Some(row) = self.rows().get(self.cursor).copied() else {
+            return;
+        };
+        let key = match row {
+            RowRef::Item(i) if self.items[i].tree.is_some() => (i, None),
+            RowRef::Group(i, g) => (i, Some(g)),
+            _ => return,
+        };
+        let open = open.unwrap_or(!self.expanded.contains(&key));
+        if open {
+            self.expanded.insert(key);
+        } else {
+            self.expanded.remove(&key);
+        }
+        self.clamp_cursor();
+    }
+
+    fn toggle_current_row(&mut self) {
+        let Some(row) = self.rows().get(self.cursor).copied() else {
+            return;
+        };
+        match row {
+            RowRef::Item(i) => {
+                if self.items[i].installed() {
+                    if let Some(tree) = &mut self.items[i].tree {
+                        let all = tree.all_selected();
+                        tree.set_all(!all);
+                    } else {
+                        self.items[i].selected = !self.items[i].selected;
+                    }
+                    self.sync_item_selection(i);
+                }
+            }
+            RowRef::Group(i, g) => {
+                if let Some(group) = self.items[i]
+                    .tree
+                    .as_mut()
+                    .and_then(|t| t.groups.get_mut(g))
+                {
+                    let all = group.selected_count() == group.versions.len();
+                    group.set_all(!all);
+                }
+                self.sync_item_selection(i);
+            }
+            RowRef::Version(i, g, v) => {
+                if let Some(tree) = &mut self.items[i].tree {
+                    tree.toggle_version(g, v);
+                }
+                self.sync_item_selection(i);
+            }
         }
         self.refresh_status();
+    }
+
+    /// 条目级 `selected` 跟随其版本树 / keep the item-level flag in sync with its tree
+    fn sync_item_selection(&mut self, i: usize) {
+        let it = &mut self.items[i];
+        if let Some(tree) = &it.tree {
+            it.selected = tree.any_selected();
+        }
     }
 
     fn toggle_all(&mut self) {
@@ -409,11 +549,15 @@ impl App {
             .items
             .iter()
             .filter(|i| i.installed())
-            .all(|i| i.selected);
+            .all(|i| i.is_fully_selected());
         for it in &mut self.items {
-            if it.installed() {
-                it.selected = !all_selected;
+            if !it.installed() {
+                continue;
             }
+            if let Some(tree) = &mut it.tree {
+                tree.set_all(!all_selected);
+            }
+            it.selected = !all_selected;
         }
         self.refresh_status();
     }
@@ -442,6 +586,7 @@ impl App {
             pos: 0,
             item_started: Instant::now(),
             before: 0,
+            item_total_before: 0,
             deleted: 0,
             item_errors: 0,
             item_note: None,
@@ -462,6 +607,7 @@ impl App {
                 return;
             };
             c.before = it.bytes;
+            c.item_total_before = it.bytes;
             c.deleted = 0;
             c.item_errors = 0;
             c.item_note = None;
@@ -481,17 +627,29 @@ impl App {
                     }
                 }
                 Clean::Delete => {
+                    // 多版本条目只删所选版本的路径，随后清扫孤儿 blob；进度条分母是所选版本量
+                    let (paths, selected_bytes, sweep) = match &it.tree {
+                        Some(tree) => (
+                            tree.selected_paths(),
+                            tree.selected_bytes(),
+                            tree.sizing == Sizing::BlobLinks,
+                        ),
+                        None => (it.dirs.clone(), it.bytes, false),
+                    };
+                    c.before = selected_bytes;
                     let (tx, cancel, generation, dirs) = (
                         self.tx.clone(),
                         Arc::clone(&self.cancel),
                         self.generation,
                         it.dirs.clone(),
                     );
+                    // 多版本条目删除版本路径本身；普通条目只清空缓存目录内容、保留目录（如 %TEMP%）
+                    let remove_roots = it.tree.is_some();
                     thread::spawn(move || {
                         let mut total = 0u64;
                         let mut errors = 0u32;
-                        for d in &dirs {
-                            let (b, e) = cleaner::delete_contents(d, &cancel, |bytes| {
+                        for p in &paths {
+                            let on_progress = |bytes: u64| {
                                 let _ = tx.send(Msg::Delete {
                                     generation,
                                     id,
@@ -499,7 +657,17 @@ impl App {
                                     done: false,
                                     errors: 0,
                                 });
-                            });
+                            };
+                            let (b, e) = if remove_roots {
+                                cleaner::remove_path(p, &cancel, on_progress)
+                            } else {
+                                cleaner::delete_contents(p, &cancel, on_progress)
+                            };
+                            total += b;
+                            errors += e;
+                        }
+                        if sweep {
+                            let (b, e) = versions::sweep_orphan_blobs(&dirs, &cancel);
                             total += b;
                             errors += e;
                         }
@@ -601,7 +769,7 @@ impl App {
         if c.queue[c.pos] != id {
             return;
         }
-        let freed = c.before.saturating_sub(after);
+        let freed = c.item_total_before.saturating_sub(after);
         let total_errors = c.item_errors + errors;
         let note = c.item_note.take();
         let status = if note.is_some() {
@@ -759,6 +927,22 @@ fn scan_item(
         files += r.files;
         errors += r.errors;
     }
+    // 多版本条目：枚举版本、归因大小并应用默认选择；先于 done 发出，Idle / 重扫处理时树已就绪
+    if let Some(mut tree) = tool.versions.and_then(|group| group(&dirs)) {
+        tree.measure(cancel);
+        tree.select_default(SystemTime::now());
+        let _ = tx.send(Msg::Tree {
+            generation,
+            id,
+            tree: Some(tree),
+        });
+    } else if tool.versions.is_some() {
+        let _ = tx.send(Msg::Tree {
+            generation,
+            id,
+            tree: None,
+        });
+    }
     let _ = tx.send(Msg::Scan {
         generation,
         id,
@@ -802,6 +986,14 @@ mod tests {
         vec![e.home.join("cache")]
     }
 
+    fn registry_dirs(e: &Env) -> Vec<PathBuf> {
+        vec![e.home.join("registry")]
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::from(code)
+    }
+
     /// 循环处理消息直到离开当前阶段（上限 15 s）
     fn settle(app: &mut App, phase: Phase) {
         let deadline = Instant::now() + Duration::from_secs(15);
@@ -825,6 +1017,7 @@ mod tests {
             exe: "",
             dirs: cache_dirs,
             probe: None,
+            versions: None,
             clean: Clean::Delete,
             risk: Risk::Safe,
         };
@@ -873,6 +1066,7 @@ mod tests {
             exe: "",
             dirs: cache_dirs,
             probe: None,
+            versions: None,
             clean: Clean::Delete,
             risk: Risk::Redownload,
         };
@@ -901,6 +1095,7 @@ mod tests {
             exe,
             dirs: cache_dirs,
             probe: None,
+            versions: None,
             clean: Clean::Command(args),
             risk: Risk::Safe,
         };
@@ -933,6 +1128,7 @@ mod tests {
             exe,
             dirs: cache_dirs,
             probe: None,
+            versions: None,
             clean: Clean::Command(args),
             risk: Risk::Safe,
         };
@@ -974,6 +1170,7 @@ mod tests {
             exe,
             dirs: cache_dirs,
             probe: None,
+            versions: None,
             clean: Clean::Command(args),
             risk: Risk::Safe,
         };
@@ -1015,6 +1212,7 @@ mod tests {
             exe: "",
             dirs: cache_dirs,
             probe: None,
+            versions: None,
             clean: Clean::Delete,
             risk: Risk::Safe,
         };
@@ -1027,6 +1225,111 @@ mod tests {
         assert!(!app.handle_key(KeyCode::Char('l').into()));
         assert_eq!(app.lang, Lang::En);
         assert_eq!(app.phase, Phase::Idle);
+    }
+
+    #[test]
+    fn version_tree_expands_toggles_and_cleans_selected_versions_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let index = tmp.path().join("registry").join("src").join("index");
+        write(&index.join("serde-1.0.0/src/lib.rs"), 100);
+        write(&index.join("serde-1.0.2/src/lib.rs"), 200);
+        write(&index.join("once-1.0.0/src/lib.rs"), 50);
+        let old = SystemTime::now() - 90 * crate::versions::OLD_VERSION_AGE;
+        fs::set_times(
+            index.join("serde-1.0.0"),
+            fs::FileTimes::new().set_modified(old),
+        )
+        .unwrap();
+        fs::set_times(
+            index.join("once-1.0.0"),
+            fs::FileTimes::new().set_modified(old),
+        )
+        .unwrap();
+        let tool = Tool {
+            name_en: "cargo",
+            name_zh: "cargo",
+            category: Category::Dev,
+            exe: "",
+            dirs: registry_dirs,
+            probe: None,
+            versions: Some(crate::versions::cargo_versions),
+            clean: Clean::Delete,
+            risk: Risk::Redownload,
+        };
+        let mut app = App::new(vec![tool], test_env(tmp.path()), Lang::En);
+        settle(&mut app, Phase::Scanning);
+        let it = &app.items[0];
+        assert_eq!(it.bytes, 350);
+        let tree = it.tree.as_ref().unwrap();
+        assert_eq!(
+            (tree.total_count(), tree.selected_count()),
+            (3, 1),
+            "只选中很久未修改的非最新版本"
+        );
+        assert!(it.selected, "Redownload 条目里有默认选中的旧版本");
+        assert_eq!(app.selected_summary(), (1, 100));
+        assert_eq!(app.rows(), vec![RowRef::Item(0)]);
+
+        // → 展开条目与组，↓ ↓ space 选中最新版本，← 折叠组
+        assert!(!app.handle_key(key(KeyCode::Right)));
+        assert_eq!(
+            app.rows(),
+            vec![RowRef::Item(0), RowRef::Group(0, 0), RowRef::Group(0, 1)]
+        );
+        app.handle_key(key(KeyCode::Down));
+        assert_eq!(app.cursor, 1, "光标在第一个组上");
+        assert!(!app.handle_key(key(KeyCode::Right)));
+        assert_eq!(
+            app.rows(),
+            vec![
+                RowRef::Item(0),
+                RowRef::Group(0, 0),
+                RowRef::Version(0, 0, 0),
+                RowRef::Version(0, 0, 1),
+                RowRef::Group(0, 1)
+            ]
+        );
+        app.handle_key(key(KeyCode::Down));
+        assert_eq!(app.cursor, 2, "最新版本行");
+        app.handle_key(key(KeyCode::Char(' ')));
+        assert_eq!(app.selected_summary(), (1, 300));
+        app.handle_key(key(KeyCode::Up));
+        assert_eq!(app.cursor, 1);
+        app.handle_key(key(KeyCode::Left));
+        assert_eq!(
+            app.rows(),
+            vec![RowRef::Item(0), RowRef::Group(0, 0), RowRef::Group(0, 1)]
+        );
+        assert_eq!(app.cursor, 1, "折叠后光标仍停在组行");
+
+        // a：单版本组尚未选中 → a 全部选中 → 再 a 全部取消 → 再 a 全部选中
+        assert!(!app.items[0].tree.as_ref().unwrap().all_selected());
+        app.handle_key(key(KeyCode::Char('a')));
+        assert_eq!(app.selected_summary(), (1, 350));
+        app.handle_key(key(KeyCode::Char('a')));
+        assert_eq!(app.selected_summary(), (0, 0));
+        assert!(!app.items[0].tree.as_ref().unwrap().all_selected());
+        app.handle_key(key(KeyCode::Char('a')));
+        assert_eq!(app.selected_summary(), (1, 350));
+
+        app.start_clean();
+        assert_eq!(app.phase, Phase::Cleaning);
+        settle(&mut app, Phase::Cleaning);
+        assert_eq!(
+            app.status,
+            Some(StatusMsg::Finished {
+                cancelled: false,
+                n: 1,
+                freed: 350
+            })
+        );
+        assert_eq!(
+            fs::read_dir(&index).unwrap().count(),
+            0,
+            "版本目录本身被删除，索引目录保留"
+        );
+        assert!(app.items[0].tree.is_none(), "没有版本后树消失");
+        assert!(!app.items[0].selected);
     }
 
     #[test]

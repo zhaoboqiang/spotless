@@ -141,7 +141,7 @@ impl Running {
 
 /// 只读文件先清除只读属性再删（git 对象、go 模块缓存等在 Windows 上为只读）
 #[allow(clippy::permissions_set_readonly_false)]
-fn remove_file(path: &Path) -> io::Result<()> {
+pub(crate) fn remove_file(path: &Path) -> io::Result<()> {
     let err = match fs::remove_file(path) {
         Ok(()) => return Ok(()),
         Err(e) => e,
@@ -245,6 +245,24 @@ pub fn delete_contents(
     (deleted, errors)
 }
 
+/// 删除文件或整个目录（含目录本身）。返回 (字节, 错误数)。
+/// Remove a file, or a directory including itself. Returns `(bytes, errors)`.
+pub fn remove_path(path: &Path, cancel: &AtomicBool, on_progress: impl FnMut(u64)) -> (u64, u32) {
+    if path.is_dir() {
+        let (bytes, errors) = delete_contents(path, cancel, on_progress);
+        if errors == 0 && fs::remove_dir(path).is_err() {
+            return (bytes, errors + 1);
+        }
+        (bytes, errors)
+    } else {
+        let len = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        match remove_file(path) {
+            Ok(()) => (len, 0),
+            Err(_) => (0, 1),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -254,6 +272,31 @@ mod tests {
             fs::create_dir_all(parent).unwrap();
         }
         fs::write(path, vec![0u8; len]).unwrap();
+    }
+
+    #[test]
+    fn remove_path_removes_files_and_whole_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(&tmp.path().join("dir/a/f"), 10);
+        write(&tmp.path().join("dir/b"), 5);
+        write(&tmp.path().join("file.bin"), 7);
+        assert_eq!(
+            remove_path(&tmp.path().join("dir"), &AtomicBool::new(false), |_| {}),
+            (15, 0)
+        );
+        assert_eq!(
+            remove_path(
+                &tmp.path().join("file.bin"),
+                &AtomicBool::new(false),
+                |_| {}
+            ),
+            (7, 0)
+        );
+        assert!(!tmp.path().join("dir").exists());
+        assert_eq!(
+            remove_path(&tmp.path().join("missing"), &AtomicBool::new(false), |_| {}),
+            (0, 1)
+        );
     }
 
     #[test]
