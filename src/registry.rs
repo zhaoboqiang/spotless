@@ -18,6 +18,8 @@ pub enum Category {
     Ai,
     Game,
     System,
+    /// 多版本安装的桌面应用 / desktop applications that keep every version
+    Apps,
 }
 
 impl Category {
@@ -31,6 +33,7 @@ impl Category {
             Self::Ai => 1,
             Self::Game => 2,
             Self::System => 3,
+            Self::Apps => 4,
         }
     }
 }
@@ -114,7 +117,7 @@ const fn tool(
     }
 }
 
-use Category::{Ai, Dev, Game, System};
+use Category::{Ai, Apps, Dev, Game, System};
 use Clean::{Command, Delete};
 use Risk::{Redownload, Safe};
 
@@ -430,6 +433,19 @@ pub fn registry() -> Vec<Tool> {
             Delete,
             Safe,
         ),
+        // 自动更新后旧版本整目录留在 Apps/；按版本删除，启动器标记的版本不可选
+        // auto-updates leave whole old versions in Apps/; deleted per version, the launcher's version is locked
+        tool(
+            "JianyingPro",
+            "剪映专业版",
+            Apps,
+            "",
+            jianying_dirs,
+            None,
+            Some(versions::app_versions),
+            Delete,
+            Safe,
+        ),
     ]
 }
 
@@ -696,6 +712,12 @@ fn epic_dirs(e: &Env) -> Vec<PathBuf> {
 
 fn temp_dirs(e: &Env) -> Vec<PathBuf> {
     windows_only(|| vec![e.temp.clone()])
+}
+
+/// 剪映专业版：`%LOCALAPPDATA%\JianyingPro\Apps\<version>` 每个版本一份完整程序，`Apps\` 根下是启动器
+/// JianyingPro: a full copy per version under `Apps\<version>`; the launcher lives in `Apps\` itself
+fn jianying_dirs(e: &Env) -> Vec<PathBuf> {
+    windows_only(|| vec![e.local.join("JianyingPro").join("Apps")])
 }
 
 #[cfg(test)]

@@ -51,7 +51,8 @@ src/
   "delete directory contents". The delete strategy always keeps the directory itself.
 - `Clean::Command` is only for official CLIs; `Risk::Redownload` items are never preselected — unless the item has a
   version tree, in which case the per-version policy in `versions.rs` decides (`KeepNewest`: old non-newest versions only;
-  `ReferencedOnly`: unreferenced Hugging Face revisions only when the referenced one holds data). Tree items are always
+  `ReferencedOnly`: unreferenced Hugging Face revisions only when the referenced one holds data; `KeepCurrent`: the
+  launcher-marked version is locked (`Version::current`) and only old others are preselected). Tree items are always
   cleaned by deleting version paths, never through the all-or-nothing official command.
 - `OLD_VERSION_AGE` (30 days) is the only "very old" threshold; changing it means changing the README and DESIGN tables too.
 - The main thread never blocks: scanning / deletion / probes run on worker threads and report through `mpsc::Msg`;

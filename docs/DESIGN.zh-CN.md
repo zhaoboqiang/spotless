@@ -13,7 +13,7 @@
 
 | 概念 | 说明 |
 |---|---|
-| Tool（工具项） | 一个可独立清理的缓存单元，归属一个分类（开发 / AI / 游戏·显卡 / 系统） |
+| Tool（工具项） | 一个可独立清理的缓存单元，归属一个分类（开发 / AI / 游戏·显卡 / 系统 / 应用） |
 | 探测 | 可执行文件在 `PATH` 中（Windows 按 `PATHEXT` 解析）**或**缓存目录存在 → 已安装 |
 | 定位 | 优先环境变量 / 官方「打印缓存路径」命令（probe），兜底默认路径；多路径取并集，仅统计存在的目录 |
 | 清理策略 `Clean` | `Command`：官方 CLI；`Delete`：官方无 CLI 时递归删除缓存目录**内容**（保留目录本身） |
@@ -59,6 +59,7 @@
 | 游戏 | Steam 着色器缓存 | `<Steam>\steamapps\shadercache` | 无官方命令 | Delete | Redownload |
 | 游戏 | Epic Games | `%LOCALAPPDATA%\EpicGamesLauncher\Saved\webcache_*` | 无官方命令 | Delete | Safe |
 | 系统 | 临时文件 | `%TEMP%` | 磁盘清理（无 CLI） | Delete | Safe |
+| 应用 | 剪映专业版 | `%LOCALAPPDATA%\JianyingPro\Apps\<version>`（每个版本一份完整程序；启动器在 `Apps\` 根下） | 无 | Delete + 树 | Safe |
 
 `bun pm cache rm` 必须带 `-g`：否则 bun 在没有 `package.json` 的目录下直接拒绝执行。
 
@@ -75,6 +76,7 @@
 | go 模块缓存 | `cache/download/<module>/@v/<version>.{zip,ziphash,mod,info}` + 解压目录 `<module>@<version>` | 模块 → 版本 | 遍历 | `KeepNewest` |
 | gradle caches | `caches/modules-2/files-2.1/<group>/<artifact>/<version>/` | `group:artifact` → 版本 | 遍历 | `KeepNewest` |
 | Maven 仓库 | `repository/<group/path>/<artifact>/<version>/`（子目录全以数字开头的目录即 artifact） | `group.path:artifact` → 版本 | 遍历 | `KeepNewest` |
+| 剪映专业版 | `Apps/<version>/`（只取名称以数字开头的子目录） | 应用 → 版本；单个组 | 遍历 | `KeepCurrent` |
 
 **默认选择**（在扫描线程中应用，展开行即可看到）：
 
@@ -84,11 +86,15 @@
 - `KeepNewest`：每组保留最新版本；其余版本修改时间早于 `OLD_VERSION_AGE`（30 天）的默认选中；修改时间未知视为很久远。
   「最新」按数字比较版本，预发布（`alpha`、`beta`、`rc`、`snapshot`、`cr`、`pre`、`dev`、`milestone`、`M1` …）排在正式版之后；
   `33.0-jre` 这类限定词视为正式版。
+- `KeepCurrent`（保留全部版本的应用）：启动器要启动的版本**锁定** —— `space`、`a`、条目行都不能选中它。
+  取 `*Packet.xml` 的 `full_appver` / `appver`，其次 `Configure.ini` 的 `last_version`，都没有则取最新。其余版本修改时间
+  早于 `OLD_VERSION_AGE` 的默认选中。首段数字 ≥ 8 位的名称（`20231011100919227_1`）是日期编码的旧命名，排在所有 `x.y.z` 之后。
 - 没有树的条目沿用简单规则：程序运行生成的（`Safe`）默认选中，`Redownload` 不选。
 
 **展示**：`→` / `Enter` 把条目展开为组、把组展开为版本，`←` 折叠。条目行显示 `删除 k/n 个版本`，组行显示 `已选/总数`，
-版本行显示大小、修改日期与 `最新` / `很久未修改` / `近期` / `被引用`。`space` 切换光标所在行（条目行即全部版本），
-`a` 作用于所有已安装条目。Hugging Face 修订显示为 7 位 sha。
+版本行显示大小、修改日期与 `使用中` / `最新` / `很久未修改` / `近期` / `被引用`。只有一个组的树（剪映专业版）不显示组行，
+`→` 直接把版本列在条目下。`space` 切换光标所在行（条目行即全部版本），`a` 作用于所有已安装条目；
+`使用中` 的版本永远不会被选中。Hugging Face 修订显示为 7 位 sha。
 
 **清理**：删除所选版本的路径（目录连同自身，文件直接删）；进度条按所选字节计算，完成后重新测量条目。
 每次扫描都会重建树，版本删光的条目恢复为普通行。

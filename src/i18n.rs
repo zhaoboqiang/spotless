@@ -32,6 +32,7 @@ pub struct Strings {
     pub clean_delete_no_cli: &'static str,
     pub detail_paths: &'static str,
     pub detail_last: &'static str,
+    pub v_current: &'static str,
     pub v_referenced: &'static str,
     pub v_newest: &'static str,
     pub v_stale: &'static str,
@@ -44,7 +45,7 @@ pub struct Strings {
 }
 
 static EN: Strings = Strings {
-    title: " developer · AI · gaming cache cleaner",
+    title: " developer · AI · gaming · apps cache cleaner",
     hint_scanning: "Detecting installed tools and measuring caches…",
     hint_idle: "c cleans the selected items; items marked re-download are off by default",
     hint_cleaning: "Esc cancels: stops after the current item",
@@ -65,6 +66,7 @@ static EN: Strings = Strings {
     clean_delete_no_cli: "delete directory contents (no official CLI)",
     detail_paths: "paths",
     detail_last: "last result",
+    v_current: "current",
     v_referenced: "referenced",
     v_newest: "newest",
     v_stale: "stale",
@@ -77,7 +79,7 @@ static EN: Strings = Strings {
 };
 
 static ZH: Strings = Strings {
-    title: " 开发 / AI / 游戏 缓存清理",
+    title: " 开发 / AI / 游戏 / 应用 缓存清理",
     hint_scanning: "正在探测已安装工具并统计缓存大小…",
     hint_idle: "按 c 清理所选；标「需重新下载」的项默认不选中",
     hint_cleaning: "按 Esc 取消：当前项结束后停止",
@@ -98,6 +100,7 @@ static ZH: Strings = Strings {
     clean_delete_no_cli: "删除目录内容（官方无 CLI）",
     detail_paths: "路径",
     detail_last: "上次结果",
+    v_current: "使用中",
     v_referenced: "被引用",
     v_newest: "最新",
     v_stale: "很久未修改",
@@ -139,10 +142,12 @@ impl Lang {
             (Lang::En, Category::Ai) => "AI",
             (Lang::En, Category::Game) => "game",
             (Lang::En, Category::System) => "system",
+            (Lang::En, Category::Apps) => "app",
             (Lang::Zh, Category::Dev) => "开发",
             (Lang::Zh, Category::Ai) => "AI",
             (Lang::Zh, Category::Game) => "游戏",
             (Lang::Zh, Category::System) => "系统",
+            (Lang::Zh, Category::Apps) => "应用",
         }
     }
 

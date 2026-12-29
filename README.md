@@ -2,15 +2,15 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-TUI cache cleaner for developer, AI and gaming environments.
+TUI cache cleaner for developer, AI, gaming and desktop-app environments.
 
 `spotless` finds the caches left behind by the tools you build software, train and run models, and
 play games with — npm, pnpm, bun, pip, uv, cargo, go, NuGet, VS Code, Hugging Face, NVIDIA / DirectX /
-Steam shader caches and more — shows how much space each one takes, then cleans the ones you pick
+Steam shader caches, old JianyingPro versions and more — shows how much space each one takes, then cleans the ones you pick
 **through each tool's own official command**, one by one, with a live progress bar.
 
 ```
-┌ spotless  developer · AI · gaming cache cleaner          24 installed · 31.2 GiB total · 13 selected 18.6 GiB ┐
+┌ spotless  developer · AI · gaming · apps cache cleaner          24 installed · 31.2 GiB total · 13 selected 18.6 GiB ┐
 │ c cleans the selected items; items marked re-download are off by default                               │
 ├─────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
 │     tool               category size     files  clean method               result                          │
@@ -40,7 +40,7 @@ Steam shader caches and more — shows how much space each one takes, then clean
 
 ## Features
 
-- 27 cache entries across **dev / AI / gaming / system**; scanning runs on 8 worker threads and never blocks the UI.
+- 28 cache entries across **dev / AI / gaming / system / apps**; scanning runs on 8 worker threads and never blocks the UI.
 - Path resolution: `CARGO_HOME`, `UV_CACHE_DIR`, `GRADLE_USER_HOME`, `NUGET_PACKAGES`, `HF_HOME`, … first, then the
   tool's own "print my cache path" command (`pnpm store path`, `pip cache dir`, `go env GOMODCACHE`, …), then defaults.
 - Official commands run detached (`CREATE_NO_WINDOW`, stderr captured); `.cmd` shims are resolved through `PATHEXT`.
@@ -51,6 +51,8 @@ Steam shader caches and more — shows how much space each one takes, then clean
   version can be toggled individually, and old versions are preselected while the newest one is kept.
 - What needs a download is never preselected: not `re-download` caches as a whole, not the newest version of a crate or
   package, and not a Hugging Face revision when the referenced one holds no data.
+- Desktop apps that keep every version after an auto-update (JianyingPro): the version the launcher starts is locked,
+  the other versions are preselected once they are older than 30 days.
 - Cancel with `Esc`: the current process tree is killed (`taskkill /T`), the current item is re-measured, then it stops.
 - English and 简体中文 interface: `--lang zh` or press `L`.
 - Single static binary, two dependencies (`ratatui`, `crossterm`), no elevated rights.
@@ -100,6 +102,7 @@ Files that are in use are counted and skipped; the item is then marked *partial*
 | Must be downloaded again as a whole (`cargo registry`, Hugging Face hub, NuGet packages, go modules, gradle, maven) | no — unless it has versions |
 | A version that is not the newest one of its name **and** was not modified within 30 days | yes (the newest version is kept) |
 | A Hugging Face revision that no `refs/*` entry points to | yes, but only if the referenced revision actually holds data |
+| An old version of an app that keeps every version (JianyingPro) | yes; the version the launcher starts is locked |
 
 ## Supported caches
 
@@ -134,6 +137,7 @@ Windows paths are primary; Linux and macOS default locations are included for th
 | Steam shader cache | — | Delete | re-download |
 | Epic Games webcache | — | Delete | safe |
 | Windows temp files | — | Delete | safe |
+| JianyingPro (old versions) | — | Delete per version | safe |
 
 Exact paths, detection rules, probes and the version-tree layouts are listed in [docs/DESIGN.md](docs/DESIGN.md).
 

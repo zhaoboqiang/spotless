@@ -308,9 +308,14 @@ impl App {
             if let Some(tree) = &it.tree
                 && self.expanded.contains(&(i, None))
             {
+                // 只有一个版本组的树（应用多版本安装）不显示组行，版本直接挂在条目下
+                // single-group trees (application versions) skip the group row
+                let single = tree.groups.len() == 1;
                 for (g, group) in tree.groups.iter().enumerate() {
-                    rows.push(RowRef::Group(i, g));
-                    if self.expanded.contains(&(i, Some(g))) {
+                    if !single {
+                        rows.push(RowRef::Group(i, g));
+                    }
+                    if single || self.expanded.contains(&(i, Some(g))) {
                         rows.extend((0..group.versions.len()).map(|v| RowRef::Version(i, g, v)));
                     }
                 }
@@ -521,7 +526,7 @@ impl App {
                     .as_mut()
                     .and_then(|t| t.groups.get_mut(g))
                 {
-                    let all = group.selected_count() == group.versions.len();
+                    let all = group.all_selected();
                     group.set_all(!all);
                 }
                 self.sync_item_selection(i);
@@ -556,8 +561,10 @@ impl App {
             }
             if let Some(tree) = &mut it.tree {
                 tree.set_all(!all_selected);
+                it.selected = tree.any_selected();
+            } else {
+                it.selected = !all_selected;
             }
-            it.selected = !all_selected;
         }
         self.refresh_status();
     }
@@ -1330,6 +1337,83 @@ mod tests {
         );
         assert!(app.items[0].tree.is_none(), "没有版本后树消失");
         assert!(!app.items[0].selected);
+    }
+
+    #[test]
+    fn single_group_tree_lists_versions_under_the_item_and_keeps_the_one_in_use() {
+        let tmp = tempfile::tempdir().unwrap();
+        let apps = tmp.path().join("JianyingPro").join("Apps");
+        write(&apps.join("11.5.0.14471/JianyingPro.exe"), 300);
+        write(&apps.join("11.1.0.14287/JianyingPro.exe"), 200);
+        fs::write(
+            apps.join("JianyingProPacket.xml"),
+            "<packet><full_appver value=\"11.5.0.14471\" /></packet>",
+        )
+        .unwrap();
+        let old = SystemTime::now() - 90 * crate::versions::OLD_VERSION_AGE;
+        fs::set_times(
+            apps.join("11.1.0.14287"),
+            fs::FileTimes::new().set_modified(old),
+        )
+        .unwrap();
+        let tool = Tool {
+            name_en: "JianyingPro",
+            name_zh: "剪映专业版",
+            category: Category::Apps,
+            exe: "",
+            dirs: |e: &Env| vec![e.home.join("JianyingPro").join("Apps")],
+            probe: None,
+            versions: Some(crate::versions::app_versions),
+            clean: Clean::Delete,
+            risk: Risk::Safe,
+        };
+        let mut app = App::new(vec![tool], test_env(tmp.path()), Lang::En);
+        settle(&mut app, Phase::Scanning);
+        // → 直接展开到版本行：单组树不显示组行
+        app.handle_key(key(KeyCode::Right));
+        assert_eq!(
+            app.rows(),
+            vec![
+                RowRef::Item(0),
+                RowRef::Version(0, 0, 0),
+                RowRef::Version(0, 0, 1)
+            ]
+        );
+        assert_eq!(
+            app.selected_summary(),
+            (1, 200),
+            "只有很久未修改的旧版本默认选中"
+        );
+
+        // ↓ space 停在使用中的版本上：无效
+        app.handle_key(key(KeyCode::Down));
+        app.handle_key(key(KeyCode::Char(' ')));
+        assert_eq!(app.selected_summary(), (1, 200), "使用中的版本不可选");
+
+        // a：该条目已「全部选中」（使用中的版本不计）→ 全部取消 → 再全部选中
+        app.handle_key(key(KeyCode::Char('a')));
+        assert_eq!(app.selected_summary(), (0, 0));
+        app.handle_key(key(KeyCode::Char('a')));
+        assert_eq!(app.selected_summary(), (1, 200));
+
+        app.start_clean();
+        assert_eq!(app.phase, Phase::Cleaning);
+        settle(&mut app, Phase::Cleaning);
+        assert_eq!(
+            app.status,
+            Some(StatusMsg::Finished {
+                cancelled: false,
+                n: 1,
+                freed: 200
+            })
+        );
+        assert!(apps.join("11.5.0.14471").is_dir(), "使用中的版本保留");
+        assert!(!apps.join("11.1.0.14287").exists(), "旧版本连目录删除");
+        assert!(
+            apps.join("JianyingProPacket.xml").is_file(),
+            "启动器文件不动"
+        );
+        assert!(!app.items[0].selected, "只剩使用中的版本，没有可清理项");
     }
 
     #[test]

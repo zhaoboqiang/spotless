@@ -232,10 +232,12 @@ fn group_row(group: &Group, expanded: bool) -> Row<'static> {
     ])
 }
 
-/// 版本标记：被引用 / 最新 / 很久未修改 / 近期
+/// 版本标记：使用中 / 被引用 / 最新 / 很久未修改 / 近期
 fn version_flag(v: &Version, policy: Policy, is_newest: bool, lang: Lang) -> &'static str {
     let t = lang.text();
-    if v.referenced {
+    if v.current {
+        t.v_current
+    } else if v.referenced {
         t.v_referenced
     } else if policy == Policy::KeepNewest && is_newest {
         t.v_newest
@@ -255,11 +257,20 @@ fn version_label(v: &Version, policy: Policy) -> String {
     }
 }
 
-fn version_row(v: &Version, policy: Policy, is_newest: bool, lang: Lang) -> Row<'static> {
+/// 单组树的版本直接挂在条目下，缩进 2 格；多组树在组行之下，缩进 4 格 / 2-space indent under the item, 4 under a group row
+fn version_row(
+    v: &Version,
+    policy: Policy,
+    is_newest: bool,
+    lang: Lang,
+    indent: &'static str,
+) -> Row<'static> {
     let modified = v.modified.map(fmt_date).unwrap_or_default();
     let flag = Span::styled(
         version_flag(v, policy, is_newest, lang),
-        if v.selected {
+        if v.current {
+            Style::new().fg(Color::Green)
+        } else if v.selected {
             Style::new().fg(Color::Yellow)
         } else {
             dim()
@@ -268,7 +279,7 @@ fn version_row(v: &Version, policy: Policy, is_newest: bool, lang: Lang) -> Row<
     Row::new([
         marker(v.selected),
         Cell::from(Line::from(vec![
-            Span::raw("    "),
+            Span::raw(indent),
             Span::raw(version_label(v, policy)),
         ])),
         Cell::from(""),
@@ -291,7 +302,13 @@ fn table_row(app: &App, row: RowRef) -> Row<'static> {
             None => Row::new(["", "", "", "", "", "", ""]),
         },
         RowRef::Version(i, g, v) => match &app.items[i].tree {
-            Some(tree) => version_row(&tree.groups[g].versions[v], tree.policy, v == 0, app.lang),
+            Some(tree) => version_row(
+                &tree.groups[g].versions[v],
+                tree.policy,
+                v == 0,
+                app.lang,
+                if tree.groups.len() == 1 { "  " } else { "    " },
+            ),
             None => Row::new(["", "", "", "", "", "", ""]),
         },
     }
@@ -311,15 +328,16 @@ fn draw_table(f: &mut Frame, area: Rect, app: &App) {
     .style(Style::new().add_modifier(Modifier::BOLD));
     let rows = app.rows();
     let table_rows: Vec<Row> = rows.iter().map(|r| table_row(app, *r)).collect();
-    // 70% of 120 cols = 76 cells for 7 columns (+1 spacing each); wider terminals grow the two Min columns
+    // 70% of 120 cols = 82 cells for 7 columns (+1 spacing each); wider terminals grow the two Min columns.
+    // Method needs 18 for `2026-09-23 current`
     let widths = [
         Constraint::Length(2),
         Constraint::Min(22),
         Constraint::Length(8),
         Constraint::Length(10),
         Constraint::Length(6),
-        Constraint::Min(17),
-        Constraint::Length(11),
+        Constraint::Min(18),
+        Constraint::Length(10),
     ];
     let table = Table::new(table_rows, widths)
         .header(header)

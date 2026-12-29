@@ -15,7 +15,7 @@ Update leftovers), deleting anything that is not a cache.
 
 | Concept | Meaning |
 |---|---|
-| Tool | One independently cleanable cache unit, belonging to a category (dev / AI / gaming·GPU / system) |
+| Tool | One independently cleanable cache unit, belonging to a category (dev / AI / gaming·GPU / system / apps) |
 | Detection | Executable found on `PATH` (via `PATHEXT` on Windows) **or** cache directory exists → installed |
 | Location | Environment variables / official "print cache path" commands (probes) first, defaults as fallback; multiple paths are unioned and only existing directories are measured |
 | `Clean` strategy | `Command`: official CLI. `Delete`: no official CLI exists → recursively delete the cache directory's **contents** (the directory itself is kept) |
@@ -61,6 +61,7 @@ Update leftovers), deleting anything that is not a cache.
 | game | Steam shader cache | `<Steam>\steamapps\shadercache` | none | Delete | Redownload |
 | game | Epic Games | `%LOCALAPPDATA%\EpicGamesLauncher\Saved\webcache_*` | none | Delete | Safe |
 | system | temp files | `%TEMP%` | Disk Cleanup (no CLI) | Delete | Safe |
+| apps | JianyingPro | `%LOCALAPPDATA%\JianyingPro\Apps\<version>` (a full copy per version; the launcher sits in `Apps\`) | none | Delete + tree | Safe |
 
 `bun pm cache rm` needs `-g`: without it bun refuses to run outside a project that has a `package.json`.
 
@@ -78,6 +79,7 @@ versions' paths — never through the all-or-nothing official command.
 | go module cache | `cache/download/<module>/@v/<version>.{zip,ziphash,mod,info}` + extracted `<module>@<version>` | module → version | walk | `KeepNewest` |
 | gradle caches | `caches/modules-2/files-2.1/<group>/<artifact>/<version>/` | `group:artifact` → version | walk | `KeepNewest` |
 | maven repository | `repository/<group/path>/<artifact>/<version>/` (a dir whose children all start with a digit is the artifact) | `group.path:artifact` → version | walk | `KeepNewest` |
+| JianyingPro | `Apps/<version>/` (only subdirectories whose name starts with a digit) | app → version; a single group | walk | `KeepCurrent` |
 
 **Default selection** (applied in the scan thread; visible as soon as the row is expanded):
 
@@ -89,12 +91,18 @@ versions' paths — never through the all-or-nothing official command.
   older than `OLD_VERSION_AGE` (30 days); an unknown mtime counts as old. "Newest" is a numeric version comparison with
   pre-releases (`alpha`, `beta`, `rc`, `snapshot`, `cr`, `pre`, `dev`, `milestone`, `M1`, …) sorting below releases;
   qualifiers such as `33.0-jre` count as releases.
+- `KeepCurrent` (applications that keep every version): the version the launcher starts is **locked** — it can never be
+  selected, not with `space`, `a` or the item row. It is `full_appver` / `appver` from `*Packet.xml`, else `last_version`
+  from `Configure.ini`, else the newest. Every other version older than `OLD_VERSION_AGE` is preselected. A name whose
+  leading number has 8+ digits (`20231011100919227_1`) is a date-coded legacy name and sorts below every `x.y.z`.
 - Items without a tree keep the simple rule: runtime-generated (`Safe`) caches are preselected, `Redownload` caches are not.
 
 **Display**: `→` / `Enter` expand an item into its groups and a group into its versions, `←` collapses. Item rows show
 `delete k/n versions`, group rows show `selected/total`, version rows show size, modification date and
-`newest` / `stale` / `recent` / `referenced`. `space` toggles the row under the cursor (an item toggles all its
-versions), `a` applies to every installed item. Hugging Face revisions are shown as 7-character shas.
+`current` / `newest` / `stale` / `recent` / `referenced`. A tree with a single group (JianyingPro) skips the group row:
+`→` lists its versions directly under the item. `space` toggles the row under the cursor (an item toggles all its
+versions), `a` applies to every installed item; a `current` version is never selected. Hugging Face revisions are shown
+as 7-character shas.
 
 **Cleaning**: the selected versions' paths are deleted (directories including themselves, files directly); the progress
 bar divides by the selected bytes and the item is re-measured afterwards. The tree is rebuilt on every scan, so an item
@@ -166,7 +174,7 @@ src/
   env.rs       Env: home / local / roaming / cache / temp + relevant env vars; PATH/PATHEXT executable lookup
   scan.rs      directory walk (no symlink following, periodic progress, cancellable)
   cleaner.rs   subprocesses (probe with timeout, Running with stderr collection and tree kill); content / path deletion (cancellable)
-  versions.rs  version trees: groupers for the six layouts, sizing (walk / blob links), ordering, default-selection policies, blob sweep
+  versions.rs  version trees: groupers for the seven layouts, sizing (walk / blob links), ordering, default-selection policies, launcher-marked lock, blob sweep
   i18n.rs      Lang (En/Zh) and every user-visible string
   ui.rs        rendering: table with tree rows, details, progress gauge, help
   util.rs      byte / count / duration / date formatting

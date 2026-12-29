@@ -30,6 +30,8 @@ pub enum Policy {
     KeepNewest,
     /// 只有未被引用的版本默认选中；被引用的删了要重新下载 / only unreferenced versions are preselected
     ReferencedOnly,
+    /// 使用中的版本不可选；其余很久未修改的默认选中（应用的多版本安装）/ the version in use is locked, old ones are preselected
+    KeepCurrent,
 }
 
 #[derive(Debug, Clone)]
@@ -40,6 +42,8 @@ pub struct Version {
     pub modified: Option<SystemTime>,
     /// 被 refs 引用（Hugging Face） / referenced by `refs/*`
     pub referenced: bool,
+    /// 使用中的版本，任何操作都不能选中（应用的多版本安装）/ the version in use, never selectable by any means
+    pub current: bool,
     pub selected: bool,
 }
 
@@ -59,9 +63,14 @@ impl Group {
         self.versions.iter().filter(|v| v.selected).count()
     }
 
+    /// 全部可选版本都已选中（使用中的版本不计）/ every selectable version selected
+    pub fn all_selected(&self) -> bool {
+        self.versions.iter().all(|v| v.current || v.selected)
+    }
+
     pub fn set_all(&mut self, selected: bool) {
         for v in &mut self.versions {
-            v.selected = selected;
+            v.selected = selected && !v.current;
         }
     }
 }
@@ -83,9 +92,7 @@ impl Tree {
     }
 
     pub fn all_selected(&self) -> bool {
-        self.groups
-            .iter()
-            .all(|g| g.selected_count() == g.versions.len())
+        self.groups.iter().all(Group::all_selected)
     }
 
     pub fn selected_bytes(&self) -> u64 {
@@ -116,6 +123,7 @@ impl Tree {
             .groups
             .get_mut(group)
             .and_then(|g| g.versions.get_mut(version))
+            && !v.current
         {
             v.selected = !v.selected;
         }
@@ -175,7 +183,8 @@ impl Tree {
 
     /// 默认选择。返回是否有选中项。
     /// `ReferencedOnly`：未被引用的修订，且同组被引用的修订确有数据（否则删了就得重新下载，不选）；
-    /// `KeepNewest`：每组保留最新版本，其余修改时间早于 `OLD_VERSION_AGE` 的选中（修改时间未知视为很久远）。
+    /// `KeepNewest`：每组保留最新版本，其余修改时间早于 `OLD_VERSION_AGE` 的选中（修改时间未知视为很久远）；
+    /// `KeepCurrent`：使用中的版本不可选，其余修改时间早于 `OLD_VERSION_AGE` 的选中。
     pub fn select_default(&mut self, now: SystemTime) -> bool {
         let mut any = false;
         for g in &mut self.groups {
@@ -189,6 +198,7 @@ impl Tree {
                 v.selected = match self.policy {
                     Policy::ReferencedOnly => !v.referenced && referenced_bytes > 0,
                     Policy::KeepNewest => i > 0 && is_old(v.modified, now),
+                    Policy::KeepCurrent => !v.current && is_old(v.modified, now),
                 };
                 any |= v.selected;
             }
@@ -327,15 +337,18 @@ fn is_prerelease(v: &str) -> bool {
     })
 }
 
-/// 版本排序键：预发布 < 正式；数字段按数值比较；无法解析的部分按字符串比较
-fn version_key(v: &str) -> (bool, Vec<u64>, String) {
+/// 版本排序键：预发布 < 正式；数字段按数值比较；无法解析的部分按字符串比较；
+/// 首段 ≥ 8 位数字是日期编码的旧命名（剪映 `20231011100919227_1`），排在所有 x.y.z 之后
+fn version_key(v: &str) -> (bool, bool, Vec<u64>, String) {
     let release = !is_prerelease(v);
-    let numbers = v
+    let numbers: Vec<u64> = v
         .split(|c: char| !c.is_ascii_digit())
         .filter(|s| !s.is_empty())
         .map(|s| s.parse().unwrap_or(0))
         .collect();
-    (release, numbers, v.to_string())
+    // a leading run of 8+ digits is a date-coded name and sorts below every x.y.z
+    let dated = numbers.first().is_none_or(|n| *n >= 10_000_000);
+    (release, !dated, numbers, v.to_string())
 }
 
 fn file_name(p: &Path) -> String {
@@ -399,6 +412,7 @@ impl Builder {
                 bytes: 0,
                 modified: None,
                 referenced: false,
+                current: false,
                 selected: false,
             });
         // 同一路径可能由多个条目推出（go 的解压目录按每个文件各推一次）/ the same path may be derived twice
@@ -493,6 +507,82 @@ pub fn nuget_versions(dirs: &[PathBuf]) -> Option<Tree> {
         }
     }
     b.build(Sizing::Walk, Policy::KeepNewest)
+}
+
+/// `<tag … value="X" …>` 里的 value
+fn xml_attr(xml: &str, tag: &str) -> Option<String> {
+    let after = xml.split(&format!("<{tag} ")).nth(1)?;
+    after
+        .split("value=\"")
+        .nth(1)?
+        .split('"')
+        .next()
+        .map(str::to_string)
+}
+
+/// 启动器要启动的版本：`*Packet.xml` 的 `full_appver`、`appver`，其次 `Configure.ini` 的 `last_version`。
+/// The version the launcher starts: `full_appver` / `appver` from `*Packet.xml`, else `last_version` from `Configure.ini`.
+fn launcher_version(apps: &Path) -> Option<String> {
+    let entries = fs::read_dir(apps).ok()?;
+    let mut ini_version = None;
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        if entry.path().extension().is_some_and(|e| e == "xml") {
+            for tag in ["full_appver", "appver"] {
+                if let Some(v) = xml_attr(&text, tag) {
+                    return Some(v);
+                }
+            }
+        } else if ini_version.is_none() {
+            ini_version = text
+                .lines()
+                .find_map(|l| l.trim().strip_prefix("last_version="))
+                .map(str::to_string);
+        }
+    }
+    ini_version
+}
+
+/// 目录名与启动器标记匹配：完全相同，或只多出 `.build` 后缀（`appver=11.5.0` ↔ `11.5.0.14471`）
+fn is_marked_version(dir: &str, mark: &str) -> bool {
+    dir == mark || dir.strip_prefix(mark).is_some_and(|r| r.starts_with('.'))
+}
+
+/// 应用多版本安装（剪映专业版）：`<App>/Apps/<version>/` 每个版本一份完整程序，`Apps/` 根下是启动器及其配置。
+/// 启动器标记的版本是使用中的版本；没有标记时取最新。
+/// Applications that keep every version (JianyingPro): `<App>/Apps/<version>/`. The version the launcher
+/// marks is in use; without a mark the newest one is.
+pub fn app_versions(dirs: &[PathBuf]) -> Option<Tree> {
+    let apps = dirs.first()?;
+    let group = apps.parent().map(file_name).unwrap_or_default();
+    let mut b = Builder::default();
+    for ver in subdirs(apps) {
+        let name = file_name(&ver);
+        if looks_like_version(&name) {
+            b.push(&group, &name, ver);
+        }
+    }
+    let mut tree = b.build(Sizing::Walk, Policy::KeepCurrent)?;
+    let versions = &mut tree.groups[0].versions;
+    let marked = launcher_version(apps).and_then(|mark| {
+        versions
+            .iter()
+            .position(|v| is_marked_version(&v.name, &mark))
+    });
+    let current = marked.or_else(|| {
+        versions
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, v)| version_key(&v.name))
+            .map(|(i, _)| i)
+    })?;
+    versions[current].current = true;
+    Some(tree)
 }
 
 /// gradle：`caches/modules-2/files-2.1/<group>/<artifact>/<version>/`
@@ -637,6 +727,10 @@ mod tests {
         assert!(is_prerelease("1.0-SNAPSHOT") && is_prerelease("1.0.2-beta.1"));
         assert!(!is_prerelease("33.0-jre") && !is_prerelease("v0.9.0-20200101000000-abcdef123456"));
         assert_eq!(version_key("v1"), version_key("v1"));
+        assert!(
+            version_key("4.8.0") > version_key("20231011100919227_1"),
+            "日期编码的旧命名排在所有 x.y.z 之后"
+        );
     }
 
     #[test]
@@ -725,6 +819,110 @@ mod tests {
             vec!["1.0.1", "1.0.0", "1.0.2-beta.1"],
             "预发布排在所有正式版之后"
         );
+    }
+
+    #[test]
+    fn app_tree_locks_the_launcher_version_and_preselects_old_ones() {
+        let tmp = tempfile::tempdir().unwrap();
+        let apps = tmp.path().join("JianyingPro").join("Apps");
+        write(&apps.join("11.5.0.14471/JianyingPro.exe"), 300);
+        write(&apps.join("11.1.0.14287/JianyingPro.exe"), 200);
+        write(&apps.join("4.8.0.10791/JianyingPro.exe"), 100);
+        write(&apps.join("20231011100919227_1/leftover"), 5);
+        write(&apps.join("JianyingPro.exe"), 50);
+        write(&apps.join("Shared/lib.dll"), 999);
+        fs::write(
+            apps.join("JianyingProPacket.xml"),
+            "<packet><appver value=\"11.5.0\" /><full_appver value=\"11.5.0.14471\" /></packet>",
+        )
+        .unwrap();
+        fs::write(
+            apps.join("Configure.ini"),
+            "\u{feff}[jianyingpro]\nlast_version=11.1.0.14287\n",
+        )
+        .unwrap();
+        for old in ["11.1.0.14287", "4.8.0.10791", "20231011100919227_1"] {
+            set_old(&apps.join(old));
+        }
+        let mut tree = app_versions(std::slice::from_ref(&apps)).unwrap();
+        tree.measure(&AtomicBool::new(false));
+        assert!(tree.select_default(SystemTime::now()));
+        let group = &tree.groups[0];
+        assert_eq!(group.name, "JianyingPro", "组名取应用目录名");
+        assert_eq!(
+            group
+                .versions
+                .iter()
+                .map(|v| v.name.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "11.5.0.14471",
+                "11.1.0.14287",
+                "4.8.0.10791",
+                "20231011100919227_1"
+            ],
+            "日期编码的旧命名排在最后；启动器文件与非版本目录不计"
+        );
+        assert!(
+            group.versions[0].current,
+            "Packet.xml 的 full_appver 是使用中的版本"
+        );
+        assert_eq!(
+            selections(&tree),
+            vec![vec![false, true, true, true]],
+            "只有非当前且很久未修改的选中"
+        );
+        assert_eq!(
+            (tree.selected_bytes(), tree.selected_paths().len()),
+            (305, 3)
+        );
+
+        tree.set_all(true);
+        assert_eq!(
+            selections(&tree),
+            vec![vec![false, true, true, true]],
+            "使用中的版本不可选"
+        );
+        assert!(tree.all_selected(), "使用中的版本不计入「全部选中」");
+        tree.toggle_version(0, 0);
+        assert!(!tree.groups[0].versions[0].selected);
+        tree.set_all(false);
+        assert_eq!(selections(&tree), vec![vec![false; 4]]);
+        assert!(!tree.all_selected());
+    }
+
+    #[test]
+    fn app_tree_falls_back_to_ini_then_newest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let apps = tmp.path().join("CapCut").join("Apps");
+        write(&apps.join("20231011100919227_1/a"), 1);
+        write(&apps.join("11.5.0.14471/a"), 2);
+        fs::write(
+            apps.join("Configure.ini"),
+            "last_version=20231011100919227_1\n",
+        )
+        .unwrap();
+        let tree = app_versions(std::slice::from_ref(&apps)).unwrap();
+        assert_eq!(tree.groups[0].name, "CapCut");
+        assert!(
+            tree.groups[0]
+                .versions
+                .iter()
+                .find(|v| v.name == "20231011100919227_1")
+                .unwrap()
+                .current,
+            "没有 Packet.xml 时用 Configure.ini 的 last_version"
+        );
+
+        fs::remove_file(apps.join("Configure.ini")).unwrap();
+        let mut tree = app_versions(std::slice::from_ref(&apps)).unwrap();
+        tree.measure(&AtomicBool::new(false));
+        let newest = &tree.groups[0].versions[0];
+        assert!(
+            newest.current && newest.name == "11.5.0.14471",
+            "没有任何标记时取最新版本，日期编码名不算最新"
+        );
+        assert!(!tree.select_default(SystemTime::now()), "刚修改的版本不选");
     }
 
     #[test]

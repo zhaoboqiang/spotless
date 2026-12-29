@@ -2,14 +2,14 @@
 
 [English](README.md) | **简体中文**
 
-面向程序员 / AI / 游戏开发环境的 TUI 缓存清理器。
+面向程序员 / AI / 游戏 / 桌面应用环境的 TUI 缓存清理器。
 
 `spotless` 找出写代码、训练运行模型、玩游戏所依赖的工具留下的缓存 —— npm、pnpm、bun、pip、uv、cargo、go、NuGet、
-VS Code、Hugging Face、NVIDIA / DirectX / Steam 着色器缓存等 —— 列出每项占用的空间，然后把你选中的项目
+VS Code、Hugging Face、NVIDIA / DirectX / Steam 着色器缓存、剪映专业版旧版本等 —— 列出每项占用的空间，然后把你选中的项目
 **逐项通过各工具自己的官方命令**清理，带实时进度条。
 
 ```
-┌ spotless  开发 / AI / 游戏 缓存清理                               24 项 · 共 31.2 GiB · 已选 13 项 18.6 GiB ┐
+┌ spotless  开发 / AI / 游戏 / 应用 缓存清理                               24 项 · 共 31.2 GiB · 已选 13 项 18.6 GiB ┐
 │ 按 c 清理所选；标「需重新下载」的项默认不选中                                                           │
 ├────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
 │     工具                 分类   大小     文件  清理方式               结果                                 │
@@ -38,7 +38,7 @@ VS Code、Hugging Face、NVIDIA / DirectX / Steam 着色器缓存等 —— 列�
 
 ## 特性
 
-- **开发 / AI / 游戏 / 系统**四类共 27 个缓存条目；8 个工作线程并发扫描，界面永不阻塞。
+- **开发 / AI / 游戏 / 系统 / 应用**五类共 28 个缓存条目；8 个工作线程并发扫描，界面永不阻塞。
 - 路径解析：先看 `CARGO_HOME`、`UV_CACHE_DIR`、`GRADLE_USER_HOME`、`NUGET_PACKAGES`、`HF_HOME` 等环境变量，
   再调用工具自己的「打印缓存路径」命令（`pnpm store path`、`pip cache dir`、`go env GOMODCACHE` …），最后用默认路径。
 - 官方命令以独立子进程运行（`CREATE_NO_WINDOW`，收集 stderr）；`.cmd` 垫片按 `PATHEXT` 解析。
@@ -46,6 +46,7 @@ VS Code、Hugging Face、NVIDIA / DirectX / Steam 着色器缓存等 —— 列�
 - 同名多版本的缓存（cargo crate、NuGet 包、go 模块、gradle / maven 构件、Hugging Face 仓库）以**树状**展示：`→` 把工具展开为组、把组展开为版本，
   每个版本可单独勾选；很久未修改的旧版本默认选中，最新版本保留。
 - 需要重新下载的永远不默认选中：`需重新下载` 的缓存整体不选，crate / 包的最新版本不选，被引用的 Hugging Face 修订没有数据时未引用修订也不选。
+- 自动更新后保留全部版本的桌面应用（剪映专业版）：启动器要启动的版本锁定不可选，其余版本超过 30 天即默认选中。
 - `Esc` 取消：杀掉整棵进程树（`taskkill /T`），重新测量当前项后停止。
 - 英文与简体中文界面：`--lang zh` 或运行时按 `L`。
 - 单个静态可执行文件，仅两个依赖（`ratatui`、`crossterm`），不需要管理员权限。
@@ -95,6 +96,7 @@ spotless --help
 | 整体需要重新下载的（cargo registry、Hugging Face hub、NuGet packages、go 模块、gradle、maven） | 否 —— 除非它有多个版本 |
 | 不是同名中最新、**且** 30 天内未修改的版本 | 是（最新版本保留） |
 | 没有任何 `refs/*` 指向的 Hugging Face 修订 | 是，但仅当被引用的修订确有数据 |
+| 保留全部版本的应用（剪映专业版）的旧版本 | 是；启动器要启动的版本锁定不可选 |
 
 ## 支持的缓存
 
@@ -128,6 +130,7 @@ spotless --help
 | Steam 着色器缓存 | — | Delete | 需重新下载 |
 | Epic Games webcache | — | Delete | 安全 |
 | Windows 临时文件 | — | Delete | 安全 |
+| 剪映专业版（旧版本） | — | 按版本删除 | 安全 |
 
 完整路径、探测规则、探测命令与多版本树的布局见 [docs/DESIGN.zh-CN.md](docs/DESIGN.zh-CN.md)。
 
