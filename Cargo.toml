@@ -1,0 +1,17 @@
+[package]
+name = "spotless"
+version = "0.1.0"
+edition = "2024"
+description = "TUI cache cleaner for developer, AI and gaming environments"
+license = "LicenseRef-MITNC-1.0"
+
+[dependencies]
+crossterm = "0.29.0"
+ratatui = "0.30.2"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[profile.release]
+lto = true
+strip = true

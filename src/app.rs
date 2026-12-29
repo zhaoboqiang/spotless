@@ -1,0 +1,953 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2026 Zhao Boqiang
+
+use std::collections::VecDeque;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+use crate::cleaner::{self, Running};
+use crate::env::Env;
+use crate::registry::{Clean, Risk, Tool};
+use crate::scan;
+use crate::util::fmt_bytes;
+
+/// 主循环 tick
+pub const TICK: Duration = Duration::from_millis(100);
+/// 官方「打印缓存路径」子进程超时
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+/// 并发扫描线程数
+const SCAN_WORKERS: usize = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanKind {
+    Initial,
+    Post,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    Cleaned,
+    /// 部分文件被占用 / 无权限，已跳过
+    Partial,
+    Failed,
+}
+
+#[derive(Debug, Clone)]
+pub struct Outcome {
+    pub freed: u64,
+    pub errors: u32,
+    pub elapsed: Duration,
+    /// 失败原因（命令退出码 + stderr 首行）
+    pub note: Option<String>,
+    pub status: Status,
+}
+
+pub struct Item {
+    pub tool: Tool,
+    pub exe: Option<PathBuf>,
+    /// 已去重、实际存在的缓存目录
+    pub dirs: Vec<PathBuf>,
+    pub bytes: u64,
+    pub files: u64,
+    pub errors: u32,
+    pub scanned: bool,
+    pub selected: bool,
+    pub outcome: Option<Outcome>,
+}
+
+impl Item {
+    fn new(tool: Tool) -> Item {
+        Item {
+            tool,
+            exe: None,
+            dirs: vec![],
+            bytes: 0,
+            files: 0,
+            errors: 0,
+            scanned: false,
+            selected: false,
+            outcome: None,
+        }
+    }
+
+    fn reset_scan(&mut self) {
+        self.exe = None;
+        self.dirs.clear();
+        self.bytes = 0;
+        self.files = 0;
+        self.errors = 0;
+        self.scanned = false;
+        self.selected = false;
+        self.outcome = None;
+    }
+
+    pub fn installed(&self) -> bool {
+        self.exe.is_some() || !self.dirs.is_empty()
+    }
+
+    /// 实际采用的清理策略：官方命令需要可执行文件在 PATH 中，否则退化为删除目录内容
+    pub fn effective_clean(&self) -> Clean {
+        match self.tool.clean {
+            Clean::Command(_) if self.exe.is_some() => self.tool.clean,
+            _ => Clean::Delete,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    Scanning,
+    Idle,
+    Cleaning,
+}
+
+pub enum Step {
+    Command { running: Running },
+    Delete,
+    PostScan,
+}
+
+pub struct Cleaning {
+    pub queue: Vec<usize>,
+    pub pos: usize,
+    pub item_started: Instant,
+    pub before: u64,
+    pub deleted: u64,
+    pub item_errors: u32,
+    pub item_note: Option<String>,
+    pub step: Step,
+    pub freed_total: u64,
+    pub cancel_requested: bool,
+}
+
+enum Msg {
+    Resolved {
+        generation: u64,
+        id: usize,
+        exe: Option<PathBuf>,
+        dirs: Vec<PathBuf>,
+    },
+    Scan {
+        generation: u64,
+        id: usize,
+        kind: ScanKind,
+        bytes: u64,
+        files: u64,
+        errors: u32,
+        done: bool,
+    },
+    Delete {
+        generation: u64,
+        id: usize,
+        bytes: u64,
+        done: bool,
+        errors: u32,
+    },
+}
+
+pub struct App {
+    pub tools: Arc<Vec<Tool>>,
+    pub env: Env,
+    pub items: Vec<Item>,
+    pub cursor: usize,
+    pub phase: Phase,
+    pub generation: u64,
+    /// 未完成的初始扫描数
+    pub pending: usize,
+    pub cleaning: Option<Cleaning>,
+    pub status: String,
+    pub ticks: u64,
+    tx: Sender<Msg>,
+    rx: Receiver<Msg>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl App {
+    pub fn new(tools: Vec<Tool>, env: Env) -> App {
+        let (tx, rx) = channel();
+        let items = tools.iter().map(|t| Item::new(*t)).collect();
+        let mut app = App {
+            tools: Arc::new(tools),
+            env,
+            items,
+            cursor: 0,
+            phase: Phase::Idle,
+            generation: 0,
+            pending: 0,
+            cleaning: None,
+            status: String::new(),
+            ticks: 0,
+            tx,
+            rx,
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+        app.start_scan();
+        app
+    }
+
+    pub fn start_scan(&mut self) {
+        self.generation += 1;
+        self.cancel.store(false, Ordering::Relaxed);
+        for it in &mut self.items {
+            it.reset_scan();
+        }
+        self.pending = self.items.len();
+        self.phase = Phase::Scanning;
+        self.status.clear();
+        let jobs: Vec<usize> = (0..self.items.len()).collect();
+        spawn_scan(
+            jobs,
+            Arc::clone(&self.tools),
+            self.env.clone(),
+            self.tx.clone(),
+            self.generation,
+            ScanKind::Initial,
+            Arc::clone(&self.cancel),
+        );
+    }
+
+    pub fn total_bytes(&self) -> u64 {
+        self.items.iter().map(|i| i.bytes).sum()
+    }
+
+    pub fn selected_summary(&self) -> (usize, u64) {
+        self.items
+            .iter()
+            .filter(|i| i.selected)
+            .fold((0, 0), |(n, b), i| (n + 1, b + i.bytes))
+    }
+
+    /// 处理后台消息；扫描完成时排序并进入 Idle
+    pub fn drain_msgs(&mut self) {
+        while let Ok(msg) = self.rx.try_recv() {
+            match msg {
+                Msg::Resolved {
+                    generation,
+                    id,
+                    exe,
+                    dirs,
+                } if generation == self.generation => {
+                    let it = &mut self.items[id];
+                    it.exe = exe;
+                    it.dirs = dirs;
+                }
+                Msg::Scan {
+                    generation,
+                    id,
+                    kind,
+                    bytes,
+                    files,
+                    errors,
+                    done,
+                } if generation == self.generation => {
+                    {
+                        let it = &mut self.items[id];
+                        it.bytes = bytes;
+                        it.files = files;
+                        it.errors = errors;
+                    }
+                    if !done {
+                        continue;
+                    }
+                    match kind {
+                        ScanKind::Initial => {
+                            self.items[id].scanned = true;
+                            self.pending -= 1;
+                            if self.pending == 0 {
+                                self.on_scan_complete();
+                            }
+                        }
+                        ScanKind::Post => self.on_post_scan(id, bytes, errors),
+                    }
+                }
+                Msg::Delete {
+                    generation,
+                    id,
+                    bytes,
+                    done,
+                    errors,
+                } if generation == self.generation => {
+                    let Some(c) = self.cleaning.as_mut() else {
+                        continue;
+                    };
+                    if c.queue[c.pos] != id {
+                        continue;
+                    }
+                    if !done {
+                        c.deleted = bytes;
+                    } else {
+                        self.on_delete_done(id, errors);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn on_scan_complete(&mut self) {
+        for it in &mut self.items {
+            it.selected = it.installed() && it.bytes > 0 && it.tool.risk == Risk::Safe;
+        }
+        self.items.sort_by(|a, b| {
+            a.tool
+                .category
+                .rank()
+                .cmp(&b.tool.category.rank())
+                .then(b.bytes.cmp(&a.bytes))
+                .then(a.tool.name.cmp(b.tool.name))
+        });
+        self.cursor = 0;
+        self.phase = Phase::Idle;
+        self.refresh_status();
+    }
+
+    /// 返回 true 退出程序
+    pub fn handle_key(&mut self, key: KeyEvent) -> bool {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Char('q') | KeyCode::Char('c') if ctrl || key.code == KeyCode::Char('q') => {
+                if self.phase == Phase::Cleaning {
+                    self.cancel_clean();
+                } else {
+                    return true;
+                }
+            }
+            KeyCode::Esc if self.phase == Phase::Cleaning => self.cancel_clean(),
+            KeyCode::Up | KeyCode::Char('k') => self.move_cursor(-1),
+            KeyCode::Down | KeyCode::Char('j') => self.move_cursor(1),
+            KeyCode::Char(' ') if self.phase == Phase::Idle => self.toggle_current(),
+            KeyCode::Char('a') if self.phase == Phase::Idle => self.toggle_all(),
+            KeyCode::Char('c') if self.phase == Phase::Idle => self.start_clean(),
+            KeyCode::Char('r') if self.phase == Phase::Idle => self.start_scan(),
+            _ => {}
+        }
+        false
+    }
+
+    fn move_cursor(&mut self, delta: isize) {
+        if self.items.is_empty() {
+            return;
+        }
+        let n = self.items.len() as isize;
+        self.cursor = (self.cursor as isize + delta).clamp(0, n - 1) as usize;
+    }
+
+    fn toggle_current(&mut self) {
+        if let Some(it) = self.items.get_mut(self.cursor)
+            && it.installed()
+        {
+            it.selected = !it.selected;
+        }
+        self.refresh_status();
+    }
+
+    fn toggle_all(&mut self) {
+        let all_selected = self
+            .items
+            .iter()
+            .filter(|i| i.installed())
+            .all(|i| i.selected);
+        for it in &mut self.items {
+            if it.installed() {
+                it.selected = !all_selected;
+            }
+        }
+        self.refresh_status();
+    }
+
+    fn refresh_status(&mut self) {
+        let (n, bytes) = self.selected_summary();
+        self.status = if n == 0 {
+            String::new()
+        } else {
+            format!("已选 {n} 项 · 可释放 {}", fmt_bytes(bytes))
+        };
+    }
+
+    fn start_clean(&mut self) {
+        let queue: Vec<usize> = self
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| i.selected && i.installed())
+            .map(|(id, _)| id)
+            .collect();
+        if queue.is_empty() {
+            self.status = "没有选中可清理的项".into();
+            return;
+        }
+        self.phase = Phase::Cleaning;
+        self.status.clear();
+        self.cleaning = Some(Cleaning {
+            queue,
+            pos: 0,
+            item_started: Instant::now(),
+            before: 0,
+            deleted: 0,
+            item_errors: 0,
+            item_note: None,
+            step: Step::PostScan,
+            freed_total: 0,
+            cancel_requested: false,
+        });
+        self.begin_item();
+    }
+
+    fn begin_item(&mut self) {
+        let id = self.cleaning.as_ref().map(|c| c.queue[c.pos]).unwrap_or(0);
+        self.cancel.store(false, Ordering::Relaxed);
+        let mut spawn_error = None;
+        let step = {
+            let it = &self.items[id];
+            let Some(c) = self.cleaning.as_mut() else {
+                return;
+            };
+            c.before = it.bytes;
+            c.deleted = 0;
+            c.item_errors = 0;
+            c.item_note = None;
+            c.item_started = Instant::now();
+            match it.effective_clean() {
+                Clean::Command(args) => {
+                    let spawned = match it.exe.as_deref() {
+                        Some(exe) => Running::spawn(exe, args),
+                        None => Err(io::Error::new(io::ErrorKind::NotFound, "not found on PATH")),
+                    };
+                    match spawned {
+                        Ok(running) => Step::Command { running },
+                        Err(e) => {
+                            spawn_error = Some(format!("无法启动 {}: {e}", it.tool.exe));
+                            Step::PostScan
+                        }
+                    }
+                }
+                Clean::Delete => {
+                    let (tx, cancel, generation, dirs) = (
+                        self.tx.clone(),
+                        Arc::clone(&self.cancel),
+                        self.generation,
+                        it.dirs.clone(),
+                    );
+                    thread::spawn(move || {
+                        let mut total = 0u64;
+                        let mut errors = 0u32;
+                        for d in &dirs {
+                            let (b, e) = cleaner::delete_contents(d, &cancel, |bytes| {
+                                let _ = tx.send(Msg::Delete {
+                                    generation,
+                                    id,
+                                    bytes: total + bytes,
+                                    done: false,
+                                    errors: 0,
+                                });
+                            });
+                            total += b;
+                            errors += e;
+                        }
+                        let _ = tx.send(Msg::Delete {
+                            generation,
+                            id,
+                            bytes: total,
+                            done: true,
+                            errors,
+                        });
+                    });
+                    Step::Delete
+                }
+            }
+        };
+        if let Some(c) = self.cleaning.as_mut() {
+            c.step = step;
+            if let Some(note) = spawn_error {
+                c.item_note = Some(note);
+                let (id, before) = (c.queue[c.pos], c.before);
+                self.on_post_scan(id, before, 1);
+            }
+        }
+    }
+
+    fn cancel_clean(&mut self) {
+        let Some(c) = self.cleaning.as_mut() else {
+            return;
+        };
+        if c.cancel_requested {
+            return;
+        }
+        c.cancel_requested = true;
+        match &mut c.step {
+            Step::Command { running } => running.kill(),
+            Step::Delete => self.cancel.store(true, Ordering::Relaxed),
+            Step::PostScan => {}
+        }
+        self.status = "正在取消：等待当前项结束…".into();
+    }
+
+    /// 每个 tick：推进动画、轮询官方命令子进程；退出后记录退出码并重扫
+    pub fn tick(&mut self) {
+        self.ticks = self.ticks.wrapping_add(1);
+        let exited = match self.cleaning.as_mut() {
+            Some(Cleaning {
+                step: Step::Command { running },
+                ..
+            }) => running.poll().map(|status| (status, running.take_stderr())),
+            _ => None,
+        };
+        let Some((status, stderr)) = exited else {
+            return;
+        };
+        let Some(c) = self.cleaning.as_mut() else {
+            return;
+        };
+        if !status.success() && !c.cancel_requested {
+            let first = stderr.lines().next().unwrap_or("").trim();
+            c.item_note = Some(if first.is_empty() {
+                format!("命令退出码 {status}")
+            } else {
+                format!("命令退出码 {status}：{first}")
+            });
+        }
+        let id = c.queue[c.pos];
+        self.start_post_scan(id);
+    }
+
+    fn on_delete_done(&mut self, id: usize, errors: u32) {
+        if let Some(c) = self.cleaning.as_mut() {
+            c.item_errors = errors;
+        }
+        self.start_post_scan(id);
+    }
+
+    fn start_post_scan(&mut self, id: usize) {
+        self.cancel.store(false, Ordering::Relaxed);
+        spawn_scan(
+            vec![id],
+            Arc::clone(&self.tools),
+            self.env.clone(),
+            self.tx.clone(),
+            self.generation,
+            ScanKind::Post,
+            Arc::clone(&self.cancel),
+        );
+        if let Some(c) = self.cleaning.as_mut() {
+            c.step = Step::PostScan;
+        }
+    }
+
+    fn on_post_scan(&mut self, id: usize, after: u64, errors: u32) {
+        let Some(c) = self.cleaning.as_mut() else {
+            return;
+        };
+        if c.queue[c.pos] != id {
+            return;
+        }
+        let freed = c.before.saturating_sub(after);
+        let total_errors = c.item_errors + errors;
+        let note = c.item_note.take();
+        let status = if note.is_some() {
+            Status::Failed
+        } else if total_errors > 0 {
+            Status::Partial
+        } else {
+            Status::Cleaned
+        };
+        let outcome = Outcome {
+            freed,
+            errors: total_errors,
+            elapsed: c.item_started.elapsed(),
+            note,
+            status,
+        };
+        c.freed_total += freed;
+        let it = &mut self.items[id];
+        it.outcome = Some(outcome);
+        it.selected = false;
+        self.finish_item();
+    }
+
+    /// 当前项结束：推进到下一项或结束清理
+    fn finish_item(&mut self) {
+        let Some(c) = self.cleaning.as_mut() else {
+            return;
+        };
+        let cancel = c.cancel_requested;
+        let freed = c.freed_total;
+        let (pos, n) = (c.pos, c.queue.len());
+        let finished = cancel || pos + 1 >= n;
+        if finished {
+            self.phase = Phase::Idle;
+            self.cleaning = None;
+            self.status = format!(
+                "{}：处理 {} 项，释放 {}",
+                if cancel { "已取消" } else { "清理完成" },
+                pos + 1,
+                fmt_bytes(freed)
+            );
+            return;
+        }
+        c.pos += 1;
+        self.begin_item();
+    }
+}
+
+/// 固定数量 worker 从队列取 Job 并扫描；每个 Job：定位 → 过滤 → 去重 → 遍历
+fn spawn_scan(
+    jobs: Vec<usize>,
+    tools: Arc<Vec<Tool>>,
+    env: Env,
+    tx: Sender<Msg>,
+    generation: u64,
+    kind: ScanKind,
+    cancel: Arc<AtomicBool>,
+) {
+    let workers = jobs.len().clamp(1, SCAN_WORKERS);
+    let queue = Arc::new(Mutex::new(jobs.into_iter().collect::<VecDeque<_>>()));
+    for _ in 0..workers {
+        let (queue, tools, env, tx, cancel) = (
+            Arc::clone(&queue),
+            Arc::clone(&tools),
+            env.clone(),
+            tx.clone(),
+            Arc::clone(&cancel),
+        );
+        thread::spawn(move || {
+            loop {
+                let job = queue.lock().unwrap().pop_front();
+                let Some(id) = job else { break };
+                scan_item(&tools[id], &env, id, generation, kind, &tx, &cancel);
+            }
+        });
+    }
+}
+
+/// 盘符根 / 用户目录 / AppData 根永不作为缓存目录
+fn is_protected(d: &Path, env: &Env) -> bool {
+    d.parent().is_none()
+        || d == env.home.as_path()
+        || d == env.local.as_path()
+        || d == env.roaming.as_path()
+}
+
+/// 去重并剔除被其他路径包含的子目录（大小写 / 分隔符差异经 canonicalize 统一）
+fn dedupe(dirs: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut keyed: Vec<(PathBuf, PathBuf)> = dirs
+        .into_iter()
+        .map(|d| {
+            let key = d.canonicalize().unwrap_or_else(|_| d.clone());
+            (key, d)
+        })
+        .collect();
+    keyed.sort_by_key(|(k, _)| k.as_os_str().len());
+    let mut keys: Vec<PathBuf> = Vec::with_capacity(keyed.len());
+    let mut out: Vec<PathBuf> = Vec::with_capacity(keyed.len());
+    for (key, d) in keyed {
+        if keys.iter().any(|k| key.starts_with(k)) {
+            continue;
+        }
+        keys.push(key);
+        out.push(d);
+    }
+    out
+}
+
+fn scan_item(
+    tool: &Tool,
+    env: &Env,
+    id: usize,
+    generation: u64,
+    kind: ScanKind,
+    tx: &Sender<Msg>,
+    cancel: &AtomicBool,
+) {
+    let exe = env.find_exe(tool.exe);
+    let mut candidates = (tool.dirs)(env);
+    if let (Some(exe), Some(probe)) = (&exe, tool.probe)
+        && let Some(out) = cleaner::probe(exe, probe.args, PROBE_TIMEOUT)
+    {
+        candidates.extend(
+            out.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(PathBuf::from),
+        );
+    }
+    let dirs = dedupe(
+        candidates
+            .into_iter()
+            .filter(|d| d.is_absolute() && d.is_dir() && !is_protected(d, env))
+            .collect(),
+    );
+    let _ = tx.send(Msg::Resolved {
+        generation,
+        id,
+        exe,
+        dirs: dirs.clone(),
+    });
+    let (mut bytes, mut files, mut errors) = (0u64, 0u64, 0u32);
+    for d in &dirs {
+        let r = scan::walk(d, cancel, |b, f| {
+            let _ = tx.send(Msg::Scan {
+                generation,
+                id,
+                kind,
+                bytes: bytes + b,
+                files: files + f,
+                errors,
+                done: false,
+            });
+        });
+        bytes += r.bytes;
+        files += r.files;
+        errors += r.errors;
+    }
+    let _ = tx.send(Msg::Scan {
+        generation,
+        id,
+        kind,
+        bytes,
+        files,
+        errors,
+        done: true,
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::registry::Category;
+    use std::collections::HashMap;
+    use std::fs;
+
+    fn write(path: &Path, len: usize) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, vec![0u8; len]).unwrap();
+    }
+
+    fn test_env(root: &Path) -> Env {
+        let mut vars = HashMap::new();
+        vars.insert("PATH".into(), std::env::var("PATH").unwrap_or_default());
+        Env {
+            home: root.to_path_buf(),
+            local: root.join("local"),
+            roaming: root.join("roaming"),
+            cache: root.join("cache"),
+            temp: root.join("temp"),
+            program_files_x86: root.join("pf"),
+            vars,
+        }
+    }
+
+    fn cache_dirs(e: &Env) -> Vec<PathBuf> {
+        vec![e.home.join("cache")]
+    }
+
+    /// 循环处理消息直到离开当前阶段（上限 15 s）
+    fn settle(app: &mut App, phase: Phase) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while app.phase == phase {
+            app.drain_msgs();
+            app.tick();
+            assert!(Instant::now() < deadline, "等待离开 {phase:?} 超时");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn scan_then_delete_roundtrip() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(&tmp.path().join("cache/a/f1"), 100);
+        write(&tmp.path().join("cache/f2"), 50);
+        let tool = Tool {
+            name: "t-cache",
+            category: Category::Dev,
+            exe: "",
+            dirs: cache_dirs,
+            probe: None,
+            clean: Clean::Delete,
+            risk: Risk::Safe,
+        };
+        let mut app = App::new(vec![tool], test_env(tmp.path()));
+        assert_eq!(app.phase, Phase::Scanning);
+        settle(&mut app, Phase::Scanning);
+        assert_eq!(app.phase, Phase::Idle);
+        let it = &app.items[0];
+        assert_eq!((it.bytes, it.files, it.errors), (150, 2, 0));
+        assert_eq!(it.dirs, vec![tmp.path().join("cache")]);
+        assert!(it.selected, "Safe 且非空的项默认选中");
+
+        app.start_clean();
+        assert_eq!(app.phase, Phase::Cleaning);
+        settle(&mut app, Phase::Cleaning);
+        assert_eq!(app.phase, Phase::Idle);
+        assert!(
+            app.status.starts_with("清理完成：处理 1 项，释放 150 B"),
+            "{}",
+            app.status
+        );
+        let it = &app.items[0];
+        let o = it.outcome.as_ref().unwrap();
+        assert_eq!((o.freed, o.status, o.errors), (150, Status::Cleaned, 0));
+        assert!(!it.selected);
+        let cache = tmp.path().join("cache");
+        assert!(cache.is_dir(), "根目录保留");
+        assert_eq!(fs::read_dir(&cache).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn redownload_items_need_explicit_selection() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(&tmp.path().join("cache/f"), 10);
+        let tool = Tool {
+            name: "redl",
+            category: Category::Dev,
+            exe: "",
+            dirs: cache_dirs,
+            probe: None,
+            clean: Clean::Delete,
+            risk: Risk::Redownload,
+        };
+        let mut app = App::new(vec![tool], test_env(tmp.path()));
+        settle(&mut app, Phase::Scanning);
+        assert!(!app.items[0].selected);
+        assert!(!app.handle_key(KeyCode::Char('c').into()), "清理不退出程序");
+        assert_eq!(app.phase, Phase::Idle);
+        assert_eq!(app.status, "没有选中可清理的项");
+    }
+
+    #[test]
+    fn official_command_runs_and_rescan_reports_zero_freed() {
+        let (exe, args): (&str, &[&str]) = if cfg!(windows) {
+            ("cmd", &["/C", "echo done"])
+        } else {
+            ("sh", &["-c", "echo done"])
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        write(&tmp.path().join("cache/f"), 10);
+        let tool = Tool {
+            name: "cmd-tool",
+            category: Category::Dev,
+            exe,
+            dirs: cache_dirs,
+            probe: None,
+            clean: Clean::Command(args),
+            risk: Risk::Safe,
+        };
+        let mut app = App::new(vec![tool], test_env(tmp.path()));
+        settle(&mut app, Phase::Scanning);
+        assert!(app.items[0].exe.is_some(), "PATH 中应能解析 {exe}");
+        app.start_clean();
+        settle(&mut app, Phase::Cleaning);
+        let o = app.items[0].outcome.as_ref().unwrap();
+        assert_eq!((o.freed, o.status), (0, Status::Cleaned));
+        assert!(o.note.is_none());
+        assert!(
+            tmp.path().join("cache/f").is_file(),
+            "命令未删除文件，重扫后字节不变"
+        );
+    }
+
+    #[test]
+    fn failing_command_is_recorded() {
+        let (exe, args): (&str, &[&str]) = if cfg!(windows) {
+            ("cmd", &["/C", "echo boom 1>&2 & exit /b 3"])
+        } else {
+            ("sh", &["-c", "echo boom >&2; exit 3"])
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let tool = Tool {
+            name: "bad",
+            category: Category::Dev,
+            exe,
+            dirs: cache_dirs,
+            probe: None,
+            clean: Clean::Command(args),
+            risk: Risk::Safe,
+        };
+        let mut app = App::new(vec![tool], test_env(tmp.path()));
+        settle(&mut app, Phase::Scanning);
+        app.items[0].selected = true;
+        app.start_clean();
+        settle(&mut app, Phase::Cleaning);
+        let o = app.items[0].outcome.as_ref().unwrap();
+        assert_eq!(o.status, Status::Failed);
+        let note = o.note.as_deref().unwrap();
+        assert!(note.contains("boom") && note.contains('3'), "{note}");
+    }
+
+    #[test]
+    fn esc_cancels_running_command_promptly() {
+        let (exe, args): (&str, &[&str]) = if cfg!(windows) {
+            ("cmd", &["/C", "ping -n 20 127.0.0.1 >nul"])
+        } else {
+            ("sh", &["-c", "sleep 20"])
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let tool = Tool {
+            name: "slow",
+            category: Category::Dev,
+            exe,
+            dirs: cache_dirs,
+            probe: None,
+            clean: Clean::Command(args),
+            risk: Risk::Safe,
+        };
+        let mut app = App::new(vec![tool], test_env(tmp.path()));
+        settle(&mut app, Phase::Scanning);
+        app.items[0].selected = true;
+        app.start_clean();
+        thread::sleep(Duration::from_millis(300));
+        let started = Instant::now();
+        assert!(!app.handle_key(KeyEvent::from(KeyCode::Esc)));
+        assert!(app.status.starts_with("正在取消"));
+        settle(&mut app, Phase::Cleaning);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "kill 后应很快结束"
+        );
+        assert!(app.status.starts_with("已取消"), "{}", app.status);
+        assert_eq!(
+            app.items[0].outcome.as_ref().unwrap().status,
+            Status::Cleaned
+        );
+    }
+
+    #[test]
+    fn dedupe_removes_duplicates_and_nested_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(tmp.path().join("a/b")).unwrap();
+        let same = tmp.path().join("a");
+        let nested = tmp.path().join("a/b");
+        let other = tmp.path().join("c");
+        fs::create_dir_all(&other).unwrap();
+        let out = dedupe(vec![
+            nested.clone(),
+            same.clone(),
+            other.clone(),
+            same.clone(),
+        ]);
+        assert_eq!(out.len(), 2);
+        assert!(out.contains(&same) || out.iter().any(|d| *d == tmp.path().join("a")));
+        assert!(out.iter().any(|d| d == &other));
+    }
+
+    #[test]
+    fn protected_dirs_are_never_scanned() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = test_env(tmp.path());
+        assert!(is_protected(&env.home, &env));
+        assert!(is_protected(&env.local, &env));
+        assert!(is_protected(
+            Path::new(if cfg!(windows) { "C:\\" } else { "/" }),
+            &env
+        ));
+        assert!(!is_protected(&env.home.join("cache"), &env));
+    }
+}
