@@ -17,7 +17,7 @@ Update leftovers), deleting anything that is not a cache.
 |---|---|
 | Tool | One independently cleanable cache unit, belonging to a category (dev / AI / gaming·GPU / system / apps) |
 | Detection | Executable found on `PATH` (via `PATHEXT` on Windows) **or** cache directory exists → installed |
-| Location | Environment variables / official "print cache path" commands (probes) first, defaults as fallback; multiple paths are unioned and only existing directories are measured |
+| Location | Environment variables / official "print cache path" commands (probes) first, defaults as fallback; multiple paths are unioned and only existing directories that can be listed are measured (e.g. `C:\Windows\Temp` without elevation is skipped) |
 | `Clean` strategy | `Command`: official CLI. `Delete`: no official CLI exists → recursively delete the cache directory's **contents** (the directory itself is kept) |
 | `Risk` | `Safe`: rebuilt automatically, preselected. `Redownload`: must be downloaded again, not preselected |
 | Fallback | A `Command` tool whose executable is not on `PATH` degrades to `Delete`; the details panel says so |
@@ -60,7 +60,7 @@ Update leftovers), deleting anything that is not a cache.
 | game | Steam download cache | `<Steam>\appcache\httpcache`; Steam path from registry `HKCU\Software\Valve\Steam\SteamPath` | client "Clear Download Cache" (no CLI) | Delete | Safe |
 | game | Steam shader cache | `<Steam>\steamapps\shadercache` | none | Delete | Redownload |
 | game | Epic Games | `%LOCALAPPDATA%\EpicGamesLauncher\Saved\webcache_*` | none | Delete | Safe |
-| system | temp files | `%TEMP%` | Disk Cleanup (no CLI) | Delete | Safe |
+| system | temp files | `%TEMP%`, `%TMP%`, `%SystemRoot%\Temp` | Disk Cleanup (no CLI) | Delete | Safe |
 | apps | JianyingPro | `%LOCALAPPDATA%\JianyingPro\Apps\<version>` (a full copy per version; the launcher sits in `Apps\`) | none | Delete + tree | Safe |
 
 `bun pm cache rm` needs `-g`: without it bun refuses to run outside a project that has a `package.json`.

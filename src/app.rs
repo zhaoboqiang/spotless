@@ -905,10 +905,17 @@ fn scan_item(
                 .map(PathBuf::from),
         );
     }
+    // 列不出内容的目录既不能测量也不能清理（如非管理员下的 C:\Windows\Temp），直接跳过
+    // a directory that cannot be listed can neither be measured nor cleaned (C:\Windows\Temp without elevation)
     let dirs = dedupe(
         candidates
             .into_iter()
-            .filter(|d| d.is_absolute() && d.is_dir() && !is_protected(d, env))
+            .filter(|d| {
+                d.is_absolute()
+                    && d.is_dir()
+                    && std::fs::read_dir(d).is_ok()
+                    && !is_protected(d, env)
+            })
             .collect(),
     );
     let _ = tx.send(Msg::Resolved {

@@ -15,7 +15,7 @@
 |---|---|
 | Tool（工具项） | 一个可独立清理的缓存单元，归属一个分类（开发 / AI / 游戏·显卡 / 系统 / 应用） |
 | 探测 | 可执行文件在 `PATH` 中（Windows 按 `PATHEXT` 解析）**或**缓存目录存在 → 已安装 |
-| 定位 | 优先环境变量 / 官方「打印缓存路径」命令（probe），兜底默认路径；多路径取并集，仅统计存在的目录 |
+| 定位 | 优先环境变量 / 官方「打印缓存路径」命令（probe），兜底默认路径；多路径取并集，仅统计存在且可列出的目录（如非管理员下的 `C:\Windows\Temp` 会被跳过） |
 | 清理策略 `Clean` | `Command`：官方 CLI；`Delete`：官方无 CLI 时递归删除缓存目录**内容**（保留目录本身） |
 | 风险 `Risk` | `Safe`：可自动重建，默认选中；`Redownload`：清理后需重新下载，默认不选中 |
 | 退化 | `Command` 的工具不在 `PATH` 时自动退化为 `Delete`，详情面板标注 |
@@ -58,7 +58,7 @@
 | 游戏 | Steam 下载缓存 | `<Steam>\appcache\httpcache`；Steam 路径取注册表 `HKCU\Software\Valve\Steam\SteamPath` | 客户端「清除下载缓存」（无 CLI） | Delete | Safe |
 | 游戏 | Steam 着色器缓存 | `<Steam>\steamapps\shadercache` | 无官方命令 | Delete | Redownload |
 | 游戏 | Epic Games | `%LOCALAPPDATA%\EpicGamesLauncher\Saved\webcache_*` | 无官方命令 | Delete | Safe |
-| 系统 | 临时文件 | `%TEMP%` | 磁盘清理（无 CLI） | Delete | Safe |
+| 系统 | 临时文件 | `%TEMP%`、`%TMP%`、`%SystemRoot%\Temp` | 磁盘清理（无 CLI） | Delete | Safe |
 | 应用 | 剪映专业版 | `%LOCALAPPDATA%\JianyingPro\Apps\<version>`（每个版本一份完整程序；启动器在 `Apps\` 根下） | 无 | Delete + 树 | Safe |
 
 `bun pm cache rm` 必须带 `-g`：否则 bun 在没有 `package.json` 的目录下直接拒绝执行。

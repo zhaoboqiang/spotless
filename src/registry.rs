@@ -673,7 +673,9 @@ fn steam_dir(e: &Env) -> Option<PathBuf> {
     if !cfg!(windows) {
         return None;
     }
-    let reg = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()))
+    let reg = e
+        .var_path("SystemRoot")
+        .unwrap_or_else(|| PathBuf::from("C:\\Windows"))
         .join("System32")
         .join("reg.exe");
     let from_reg = cleaner::probe(
@@ -710,8 +712,17 @@ fn epic_dirs(e: &Env) -> Vec<PathBuf> {
     windows_only(|| subdirs_matching(e.local.join("EpicGamesLauncher").join("Saved"), "webcache"))
 }
 
+/// 临时文件：用户 `%TEMP%`、`%TMP%`，以及系统 `%SystemRoot%\Temp`。系统目录通常要管理员权限才能列出，
+/// 列不出的候选在扫描阶段跳过（非管理员下不会显示一个永远清不掉的项）
+/// Temp files: the user's `%TEMP%` / `%TMP%` and the system's `%SystemRoot%\Temp`. Listing the system one usually needs
+/// elevation; candidates that cannot be listed are dropped while scanning.
 fn temp_dirs(e: &Env) -> Vec<PathBuf> {
-    windows_only(|| vec![e.temp.clone()])
+    windows_only(|| {
+        let mut dirs = vec![e.temp.clone()];
+        dirs.extend(e.var_path("TMP"));
+        dirs.extend(e.var_path("SystemRoot").map(|root| root.join("Temp")));
+        dirs
+    })
 }
 
 /// 剪映专业版：`%LOCALAPPDATA%\JianyingPro\Apps\<version>` 每个版本一份完整程序，`Apps\` 根下是启动器
@@ -816,6 +827,21 @@ mod tests {
         assert_eq!(
             get("NuGet packages", nuget_pkg_dirs),
             tmp.path().join("pkgs")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn temp_covers_user_tmp_and_system_temp() {
+        let mut env = Env::from_env();
+        env.vars.insert("TMP".into(), "D:\\scratch".into());
+        env.vars.insert("SystemRoot".into(), "D:\\win".into());
+        let dirs = temp_dirs(&env);
+        assert!(dirs.contains(&env.temp), "%TEMP%");
+        assert!(dirs.contains(&PathBuf::from("D:\\scratch")), "%TMP%");
+        assert!(
+            dirs.contains(&PathBuf::from("D:\\win\\Temp")),
+            "system temp under %SystemRoot%"
         );
     }
 

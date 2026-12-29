@@ -11,6 +11,8 @@ const ENV_KEYS: &[&str] = &[
     "LOCALAPPDATA",
     "APPDATA",
     "TEMP",
+    "TMP",
+    "SystemRoot",
     "ProgramFiles(x86)",
     "CARGO_HOME",
     "UV_CACHE_DIR",
